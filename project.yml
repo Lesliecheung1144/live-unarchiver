@@ -3,12 +3,29 @@ options:
   bundleIdPrefix: com.leslie
   deploymentTarget:
     iOS: "16.0"
+packages:
+  ZipArchive:
+    url: https://github.com/ZipArchive/ZipArchive
+    exactVersion: 2.6.0
+  UnrarKit:
+    url: https://github.com/abbeycode/UnrarKit
+    branch: master
+  PLzmaSDK:
+    url: https://github.com/OlehKulykov/PLzmaSDK
+    exactVersion: 1.4.9
 targets:
   LiveUnarchiver:
     type: application
     platform: iOS
     sources:
       - LiveUnarchiver
+    dependencies:
+      - package: ZipArchive
+        product: ZipArchive
+      - package: UnrarKit
+        product: UnrarKit
+      - package: PLzmaSDK
+        product: PLzmaSDK-Static
     info:
       path: LiveUnarchiver/Info.plist
       properties:
@@ -47,8 +64,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.leslie.liveunarchiver
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "0.2.0"
+        CURRENT_PROJECT_VERSION: "2"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGNING_ALLOWED: NO
