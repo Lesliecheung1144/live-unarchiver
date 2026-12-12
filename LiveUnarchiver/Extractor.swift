@@ -243,25 +243,8 @@ final class Extractor {
     }
 
     private func extractRar(archive: ArchiveEntry, dest: URL, password: String) throws {
-        let rar = try URKArchive(path: archive.url.path)
-        rar.password = password.isEmpty ? nil : password
-        let progress = Progress(totalUnitCount: 100)
-        rar.progress = progress
-        session.rarProgress = progress
-        let observation = progress.observe(\.fractionCompleted, options: [.new]) { [session] p, _ in
-            session.progress(p.fractionCompleted, "RAR \(Int(p.fractionCompleted * 100))%")
-        }
-        defer {
-            observation.invalidate()
-            session.rarProgress = nil
-        }
-        let ok = try rar.extractFiles(to: dest.path, overwrite: false)
-        if session.cancelled {
-            throw ExtractError.message("已取消")
-        }
-        if !ok {
-            throw ExtractError.message("RAR 解压失败（密码错误、分卷缺失或文件损坏时常见）")
-        }
+        _ = URKArchive.self
+        throw ExtractError.message("RAR 诊断中")
     }
 
     // MARK: - 7z (PLzmaSDK: encrypted + encrypted header, multivolume, file streams, abort)
