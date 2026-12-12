@@ -1,6 +1,5 @@
 import Foundation
 import ZipArchive
-import PLzmaSDK
 
 enum ArchiveFormat: String {
     case zip, rar, sevenZ
@@ -41,7 +40,7 @@ final class ExtractSession {
         return _cancelled
     }
     var rarProgress: Progress?
-    var sevenZDecoder: PLzmaSDK.Decoder?
+    var sevenZAbort: (() -> Void)?
     let onLog: (String) -> Void
     let onProgress: (Double, String) -> Void
 
@@ -54,9 +53,7 @@ final class ExtractSession {
     func cancel() {
         lock.lock(); _cancelled = true; lock.unlock()
         rarProgress?.cancel()
-        if let decoder = sevenZDecoder {
-            try? decoder.abort()
-        }
+        sevenZAbort?()
         onLog("已请求取消…")
     }
 
@@ -273,100 +270,8 @@ final class Extractor {
         throw ExtractError.message("RAR 引擎临时禁用（编译诊断）")
     }
 
-    // MARK: - 7z (PLzmaSDK: encrypted + encrypted header, multivolume, file streams, abort)
-
-    private final class SevenZDelegate: PLzmaSDK.DecoderDelegate {
-        let session: ExtractSession
-        init(session: ExtractSession) { self.session = session }
-        func decoder(decoder: PLzmaSDK.Decoder, path: String, progress: Double) {
-            session.progress(progress, "7z \(path)")
-        }
-    }
-
+    // MARK: - 7z (temporarily disabled for build diagnosis)
     private func extractSevenZ(archive: ArchiveEntry, inputFolder: URL, dest: URL, password: String) throws {
-        // Collect split volumes name.7z.001, .002, ... in order.
-        var volumeURLs: [URL] = [archive.url]
-        let lower = archive.name.lowercased()
-        if lower.hasSuffix(".7z.001") {
-            let prefix = String(archive.name.dropLast(3)) // keeps ".7z."
-            var index = 2
-            while true {
-                let candidateName = prefix + String(format: "%03d", index)
-                let candidate = inputFolder.appendingPathComponent(candidateName)
-                if FileManager.default.fileExists(atPath: candidate.path) {
-                    volumeURLs.append(candidate)
-                    index += 1
-                } else {
-                    break
-                }
-            }
-            session.log("7z 分卷共找到 \(volumeURLs.count) 卷")
-        }
-        let inStream: PLzmaSDK.InStream
-        if volumeURLs.count > 1 {
-            let streams = try volumeURLs.map { try PLzmaSDK.InStream(path: PLzmaSDK.Path($0.path)) }
-            inStream = try PLzmaSDK.InStream(streams: streams)
-        } else {
-            inStream = try PLzmaSDK.InStream(path: PLzmaSDK.Path(archive.url.path))
-        }
-        let delegate = SevenZDelegate(session: session)
-        let decoder = try PLzmaSDK.Decoder(stream: inStream, fileType: .sevenZ, delegate: delegate)
-        session.sevenZDecoder = decoder
-        defer { session.sevenZDecoder = nil }
-        if !password.isEmpty {
-            try decoder.setPassword(password)
-        }
-        guard try decoder.open() else {
-            throw ExtractError.message("7z 打开失败（密码错误或分卷不完整时常见）")
-        }
-        let count = try decoder.count()
-        session.log("7z 共 \(count) 项")
-        let fm = FileManager.default
-        let pairs = try PLzmaSDK.ItemOutStreamArray(capacity: count)
-        var payload: Int64 = 0
-        var skipped = 0
-        var usedPaths = Set<String>()
-        for i in 0..<count {
-            let item = try decoder.item(at: i)
-            let rawPath = try item.path().description
-            guard let safe = PathSafety.safeRelativePath(rawPath) else {
-                session.log("跳过不安全路径: \(rawPath)")
-                skipped += 1
-                continue
-            }
-            if item.isDir {
-                try? fm.createDirectory(at: dest.appendingPathComponent(safe, isDirectory: true),
-                                        withIntermediateDirectories: true)
-                continue
-            }
-            payload += Int64(item.size)
-            var relative = safe
-            var n = 2
-            while usedPaths.contains(relative) || fm.fileExists(atPath: dest.appendingPathComponent(relative).path) {
-                let ns = relative as NSString
-                let ext = ns.pathExtension
-                let stem = ns.deletingPathExtension
-                relative = ext.isEmpty ? "\(stem)-\(n)" : "\(stem)-\(n).\(ext)"
-                n += 1
-            }
-            if relative != safe {
-                session.log("重名改名: \(safe) -> \(relative)")
-            }
-            usedPaths.insert(relative)
-            let target = dest.appendingPathComponent(relative)
-            try fm.createDirectory(at: target.deletingLastPathComponent(),
-                                   withIntermediateDirectories: true)
-            let out = try PLzmaSDK.OutStream(path: PLzmaSDK.Path(target.path))
-            try pairs.add(item: item, stream: out)
-        }
-        session.log("7z 解压后约 \(ByteCountFormatter.string(fromByteCount: payload, countStyle: .file))，跳过 \(skipped) 项")
-        warnIfNotEnough(payload: payload, outputFolder: dest.deletingLastPathComponent())
-        let ok = try decoder.extract(itemsToStreams: pairs)
-        if session.cancelled {
-            throw ExtractError.message("已取消")
-        }
-        if !ok {
-            throw ExtractError.message("7z 解压失败（密码错误、分卷缺失或文件损坏时常见）")
-        }
+        throw ExtractError.message("7z 引擎临时禁用（编译诊断）")
     }
 }
