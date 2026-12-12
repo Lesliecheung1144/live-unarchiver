@@ -763,11 +763,11 @@ struct ContentView: View {
     var body: some View {
         TabView {
             ExtractTab(model: model)
-                .tabItem { Label("解压", systemName: "archivebox.fill") }
+                .tabItem { Label("解压", systemImage: "archivebox.fill") }
             HistoryTab(model: model)
-                .tabItem { Label("历史", systemName: "clock.arrow.circlepath") }
+                .tabItem { Label("历史", systemImage: "clock.arrow.circlepath") }
             SettingsTab(model: model)
-                .tabItem { Label("设置", systemName: "gearshape.fill") }
+                .tabItem { Label("设置", systemImage: "gearshape.fill") }
         }
     }
 }
