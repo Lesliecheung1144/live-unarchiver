@@ -767,3 +767,5 @@ struct ContentView: View {
 }
 
 // v0.3.0 native UI + icon
+
+// v0.3.0
