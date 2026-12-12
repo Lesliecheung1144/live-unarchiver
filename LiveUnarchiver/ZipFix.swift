@@ -1,4 +1,5 @@
 import Foundation
+import libzstd
 
 // ZIP diagnostics, filename-encoding detection/rename, and a fallback
 // streaming extractor for archives SSZipArchive (minizip, zlib codec only,
@@ -342,7 +343,190 @@ enum ZipRenameFix {
 final class ZipFallbackExtractor {
     let session: ExtractSession
     init(session: ExtractSession) { self.session = session }
+
     func extract(archiveURL: URL, dest: URL, diagnostic: ZipDiagnostic, encoding: UInt) throws {
-        throw ExtractError.message("备用解压器诊断桩")
+        if diagnostic.encryptedCount > 0 {
+            throw ExtractError.message("ZIP 有 \(diagnostic.encryptedCount) 个加密条目，备用解压器不支持加密")
+        }
+        let unsupported = diagnostic.methodHistogram.map { $0.0 }
+            .filter { ![0, 8, 93].contains($0) }
+        if !unsupported.isEmpty {
+            let desc = unsupported.map { "\($0) \(ZipDiagnostic.methodName($0))" }.joined(separator: ", ")
+            throw ExtractError.message("ZIP 含备用解压器暂不支持的压缩方法: \(desc)（请回传此日志）")
+        }
+        let fh = try FileHandle(forReadingFrom: archiveURL)
+        defer { try? fh.close() }
+        let fm = FileManager.default
+        let total = max(diagnostic.entries.count, 1)
+        var usedPaths = Set<String>()
+        for (index, entry) in diagnostic.entries.enumerated() {
+            if session.cancelled { throw ExtractError.message("已取消") }
+            guard let rawName = ZipEncoding.decode(entry.nameBytes, encoding: encoding) else {
+                session.log("跳过无法解码文件名的条目 #\(index + 1)")
+                continue
+            }
+            guard let safe = PathSafety.safeRelativePath(rawName) else {
+                if !entry.isDirectory { session.log("跳过不安全路径: \(rawName)") }
+                continue
+            }
+            if entry.isDirectory {
+                try? fm.createDirectory(at: dest.appendingPathComponent(safe, isDirectory: true),
+                                        withIntermediateDirectories: true)
+                continue
+            }
+            var relative = safe
+            var n = 2
+            while usedPaths.contains(relative) || fm.fileExists(atPath: dest.appendingPathComponent(relative).path) {
+                let ns = relative as NSString
+                let ext = ns.pathExtension
+                relative = ext.isEmpty ? "\(ns.deletingPathExtension)-\(n)" : "\(ns.deletingPathExtension)-\(n).\(ext)"
+                n += 1
+            }
+            usedPaths.insert(relative)
+            let target = dest.appendingPathComponent(relative)
+            try fm.createDirectory(at: target.deletingLastPathComponent(),
+                                   withIntermediateDirectories: true)
+            session.progress(Double(index) / Double(total), "ZIP备用 \(index + 1)/\(total) \(relative)")
+            try extractEntry(fh: fh, entry: entry, diagnostic: diagnostic, target: target)
+        }
+        session.progress(1, "完成")
+    }
+
+    private func extractEntry(fh: FileHandle, entry: ZipEntryInfo,
+                              diagnostic: ZipDiagnostic, target: URL) throws {
+        let localPos = entry.localHeaderOffset + max(diagnostic.prependedOffset, 0)
+        try fh.seek(toOffset: UInt64(localPos))
+        let header = fh.readData(ofLength: 30)
+        guard header.count == 30 else {
+            throw ExtractError.message("ZIP 本地文件头读取失败: \(target.lastPathComponent)")
+        }
+        let sig = UInt32(header[0]) | (UInt32(header[1]) << 8) | (UInt32(header[2]) << 16) | (UInt32(header[3]) << 24)
+        guard sig == 0x04034b50 else {
+            throw ExtractError.message("ZIP 本地文件头签名异常: \(target.lastPathComponent)")
+        }
+        let nameLen = Int(UInt16(header[26]) | (UInt16(header[27]) << 8))
+        let extraLen = Int(UInt16(header[28]) | (UInt16(header[29]) << 8))
+        try fh.seek(toOffset: UInt64(localPos + 30 + Int64(nameLen) + Int64(extraLen)))
+        FileManager.default.createFile(atPath: target.path, contents: nil)
+        let out = try FileHandle(forWritingTo: target)
+        defer { try? out.close() }
+        var remaining = entry.compressedSize
+        var written: Int64 = 0
+        func nextChunk() -> Data {
+            if remaining <= 0 { return Data() }
+            let d = fh.readData(ofLength: Int(min(remaining, 1024 * 1024)))
+            remaining -= Int64(d.count)
+            return d
+        }
+        func write(_ d: Data) {
+            if d.isEmpty { return }
+            out.write(d)
+            written += Int64(d.count)
+        }
+        switch entry.actualMethod {
+        case 0:
+            while true {
+                if session.cancelled { throw ExtractError.message("已取消") }
+                let d = nextChunk()
+                if d.isEmpty { break }
+                write(d)
+            }
+        case 8:
+            try inflateRaw(nextChunk: nextChunk, write: write)
+        case 93:
+            try zstdDecompress(nextChunk: nextChunk, write: write)
+        default:
+            throw ExtractError.message("ZIP 不支持的压缩方法 \(entry.actualMethod) \(ZipDiagnostic.methodName(entry.actualMethod))")
+        }
+        if entry.uncompressedSize > 0, written != entry.uncompressedSize {
+            throw ExtractError.message("ZIP 条目大小不符 \(target.lastPathComponent): 期望 \(entry.uncompressedSize)，实际 \(written)")
+        }
+    }
+
+    private func inflateRaw(nextChunk: () -> Data, write: (Data) -> Void) throws {
+        var stream = ZStream()
+        let version = String(cString: zlibVersion())
+        var ret = inflateInit2_(&stream, -15, version, Int32(MemoryLayout<ZStream>.size))
+        guard ret == 0 else { throw ExtractError.message("zlib 初始化失败 \(ret)") }
+        defer { inflateEnd(&stream) }
+        let outSize = 1024 * 1024
+        var outBuf = [UInt8](repeating: 0, count: outSize)
+        while true {
+            if session.cancelled { throw ExtractError.message("已取消") }
+            let input = nextChunk()
+            if input.isEmpty { break }
+            var inBytes = [UInt8](repeating: 0, count: input.count)
+            input.copyBytes(to: &inBytes, count: input.count)
+            stream.next_in = UnsafeMutablePointer(mutating: inBytes)
+            stream.avail_in = UInt32(input.count)
+            while stream.avail_in > 0 {
+                stream.next_out = UnsafeMutablePointer(mutating: outBuf)
+                stream.avail_out = UInt32(outSize)
+                ret = inflate(&stream, 0)
+                let produced = outSize - Int(stream.avail_out)
+                if produced > 0 { write(Data(outBuf[0..<produced])) }
+                if ret == 1 { return } // Z_STREAM_END
+                guard ret == 0 else {
+                    throw ExtractError.message("Deflate 解压失败 zlib=\(ret)")
+                }
+                if produced == 0 { break }
+            }
+            withExtendedLifetime(inBytes) {}
+        }
+    }
+
+    private func zstdDecompress(nextChunk: () -> Data, write: (Data) -> Void) throws {
+        guard let dctx = ZSTD_createDCtx() else {
+            throw ExtractError.message("zstd 初始化失败")
+        }
+        defer { ZSTD_freeDCtx(dctx) }
+        let outSize = 1024 * 1024
+        var outBuf = [UInt8](repeating: 0, count: outSize)
+        while true {
+            if session.cancelled { throw ExtractError.message("已取消") }
+            let input = nextChunk()
+            if input.isEmpty { break }
+            var inBytes = [UInt8](repeating: 0, count: input.count)
+            input.copyBytes(to: &inBytes, count: input.count)
+            var inBuf = ZSTD_inBuffer(src: inBytes, size: inBytes.count, pos: 0)
+            while inBuf.pos < inBuf.size {
+                var out = ZSTD_outBuffer(dst: &outBuf, size: outSize, pos: 0)
+                let ret = ZSTD_decompressStream(dctx, &out, &inBuf)
+                if ZSTD_isError(ret) != 0 {
+                    throw ExtractError.message("Zstandard 解压失败 code=\(ret)")
+                }
+                if out.pos > 0 { write(Data(outBuf[0..<out.pos])) }
+                if ret == 0 { break }
+            }
+            withExtendedLifetime(inBytes) {}
+        }
     }
 }
+
+// zlib C API via system libz (linked with -lz); struct layout matches z_stream.
+struct ZStream {
+    var next_in: UnsafeMutablePointer<UInt8>? = nil
+    var avail_in: UInt32 = 0
+    var total_in: UInt = 0
+    var next_out: UnsafeMutablePointer<UInt8>? = nil
+    var avail_out: UInt32 = 0
+    var total_out: UInt = 0
+    var msg: UnsafeMutablePointer<CChar>? = nil
+    var state: UnsafeMutableRawPointer? = nil
+    var zalloc: UnsafeMutableRawPointer? = nil
+    var zfree: UnsafeMutableRawPointer? = nil
+    var opaque: UnsafeMutableRawPointer? = nil
+    var data_type: Int32 = 0
+    var adler: UInt = 0
+    var reserved: UInt = 0
+}
+
+@_silgen_name("zlibVersion")
+func zlibVersion() -> UnsafePointer<CChar>
+@_silgen_name("inflateInit2_")
+func inflateInit2_(_ stream: UnsafeMutablePointer<ZStream>, _ windowBits: Int32,
+                   _ version: UnsafePointer<CChar>, _ streamSize: Int32) -> Int32
+@_silgen_name("inflate")
+func inflate(_ stream: UnsafeMutablePointer<ZStream>, _ flush: Int32) -> Int32
+@_silgen_name("inflateEnd")
+func inflateEnd(_ stream: UnsafeMutablePointer<ZStream>) -> Int32
