@@ -70,20 +70,29 @@ enum ZipEncoding {
     }
 
     /// Pick the most plausible filename encoding for the whole archive.
-    static func detect(entries: [ZipEntryInfo]) -> UInt {
+    /// Returns nil when there are no entries to judge from (central
+    /// directory unreadable) instead of pretending UTF-8.
+    static func detect(entries: [ZipEntryInfo]) -> UInt? {
+        if entries.isEmpty { return nil }
         let nonASCII = entries.filter { $0.nameBytes.contains(where: { $0 >= 0x80 }) }
         if nonASCII.isEmpty { return String.Encoding.utf8.rawValue }
         if nonASCII.allSatisfy({ $0.flags & 0x800 != 0 }) {
             return String.Encoding.utf8.rawValue
         }
+        return detect(nameBytesList: nonASCII.map { $0.nameBytes })
+    }
+
+    static func detect(nameBytesList: [Data]) -> UInt? {
+        let nonASCII = nameBytesList.filter { $0.contains(where: { $0 >= 0x80 }) }
+        if nonASCII.isEmpty { return nil }
         let candidates: [UInt] = [String.Encoding.utf8.rawValue, gb18030, shiftJIS, big5]
         var best: UInt = String.Encoding.utf8.rawValue
         var bestScore = Int.min
         for enc in candidates {
             var total = 0
             var ok = true
-            for e in nonASCII {
-                guard let s = decode(e.nameBytes, encoding: enc) else { ok = false; break }
+            for bytes in nonASCII {
+                guard let s = decode(bytes, encoding: enc) else { ok = false; break }
                 total += score(s)
             }
             if !ok { total -= 1000 }
@@ -145,17 +154,21 @@ struct ZipDiagnostic {
         }
     }
 
-    func logLines(encoding: UInt) -> [String] {
+    func logLines(encoding: UInt?) -> [String] {
         var lines: [String] = []
         let methods = methodHistogram
             .map { "\($0.0) \(ZipDiagnostic.methodName($0.0))×\($0.1)" }
             .joined(separator: ", ")
         lines.append("ZIP 诊断: 条目 \(totalEntries)（中央目录读到 \(entries.count)），压缩方法 [\(methods)]，加密条目 \(encryptedCount)，UTF-8 文件名标记 \(utf8FlagCount)，zip64=\(isZip64 ? "是" : "否")，前置偏移 \(prependedOffset)，磁盘号 \(diskNumber)")
         if let first = entries.first {
-            let name = ZipEncoding.decode(first.nameBytes, encoding: encoding) ?? "<无法解码>"
+            let name = encoding.flatMap { ZipEncoding.decode(first.nameBytes, encoding: $0) } ?? "<无法解码>"
             lines.append("ZIP 首条目: \(name) 方法=\(first.actualMethod) \(ZipDiagnostic.methodName(first.actualMethod)) 加密=\(first.isEncrypted ? "是" : "否") UTF8标记=\(first.isUTF8Flag ? "是" : "否") 压缩后=\(first.compressedSize) 解压后=\(first.uncompressedSize)")
         }
-        lines.append("ZIP 文件名编码判断: \(ZipEncoding.label(for: encoding))")
+        if let encoding {
+            lines.append("ZIP 文件名编码判断: \(ZipEncoding.label(for: encoding))")
+        } else {
+            lines.append("ZIP 文件名编码判断: 失败（中央目录读到 \(entries.count) 条目，无样本；解压后将按乱码文件名再判断，仍不行请手动选 GBK 重试）")
+        }
         return lines
     }
 }
@@ -223,72 +236,114 @@ enum ZipCentralDirectory {
             cdSize = Int64(u64(rec, 40))
             cdOffset = Int64(u64(rec, 48))
         }
-        let prepended = (eocdAbs - cdSize) - cdOffset
-        let cdStart = cdOffset + max(prepended, 0)
-        guard cdStart >= 0, cdSize >= 0, cdStart + cdSize <= fileSize else {
-            throw ExtractError.message("ZIP 诊断: 中央目录位置异常 offset=\(cdOffset) size=\(cdSize) 文件大小=\(fileSize)")
-        }
-        // Stream the central directory in chunks; it is normally small
-        // compared with the archive, but cap what we hold in memory.
-        let cdToRead = min(cdSize, 256 * 1024 * 1024)
-        try fh.seek(toOffset: UInt64(cdStart))
-        var cd = Data()
-        var remaining = cdToRead
-        while remaining > 0 {
-            let chunk = fh.readData(ofLength: Int(min(remaining, 4 * 1024 * 1024)))
-            if chunk.isEmpty { break }
-            cd.append(chunk)
-            remaining -= Int64(chunk.count)
-        }
-        var entries: [ZipEntryInfo] = []
-        var p = 0
-        while p + 46 <= cd.count {
-            guard u32(cd, p) == 0x02014b50 else { break }
-            let versionMadeBy = u16(cd, p + 4)
-            let flags = u16(cd, p + 8)
-            let method = u16(cd, p + 10)
-            let crc = u32(cd, p + 16)
-            var comp = Int64(u32(cd, p + 20))
-            var uncomp = Int64(u32(cd, p + 24))
-            let nameLen = Int(u16(cd, p + 28))
-            let extraLen = Int(u16(cd, p + 30))
-            let commentLen = Int(u16(cd, p + 32))
-            var diskStart = UInt32(u16(cd, p + 34))
-            let externalAttrs = u32(cd, p + 38)
-            var localOffset = Int64(u32(cd, p + 42))
-            let nameStart = p + 46
-            guard nameStart + nameLen + extraLen + commentLen <= cd.count else { break }
-            let nameBytes = cd.subdata(in: nameStart..<(nameStart + nameLen))
-            let extra = cd.subdata(in: (nameStart + nameLen)..<(nameStart + nameLen + extraLen))
-            var actualMethod = method
-            // Parse extra fields: zip64 (0x0001) and WinZip AES (0x9901).
-            var q = 0
-            while q + 4 <= extra.count {
-                let tag = u16(extra, q)
-                let len = Int(u16(extra, q + 2))
-                let body = q + 4
-                guard body + len <= extra.count else { break }
-                if tag == 0x0001 {
-                    var r = body
-                    if uncomp == 0xFFFFFFFF, r + 8 <= body + len { uncomp = Int64(u64(extra, r)); r += 8 }
-                    if comp == 0xFFFFFFFF, r + 8 <= body + len { comp = Int64(u64(extra, r)); r += 8 }
-                    if localOffset == 0xFFFFFFFF, r + 8 <= body + len { localOffset = Int64(u64(extra, r)); r += 8 }
-                    if diskStart == 0xFFFF, r + 4 <= body + len { diskStart = u32(extra, r) }
-                } else if tag == 0x9901, len >= 7 {
-                    actualMethod = u16(extra, body + 5)
-                }
-                q = body + len
+        // The gap between the central directory and EOCD is NOT always a
+        // prepended stub: zip64 EOCD record+locator (56+20=76 bytes) or a
+        // digital-signature record can sit there even when EOCD fields are
+        // not saturated, and some tools adjust offsets for a stub while
+        // others do not. So try every plausible CD start and keep the one
+        // that parses the most entries; effective prepended offset is then
+        // derived from the winning start (used for local header offsets).
+        let naivePrepended = (eocdAbs - cdSize) - cdOffset
+        func readRegion(start: Int64, length: Int64) -> Data {
+            guard start >= 0, length > 0, start < fileSize else { return Data() }
+            let toRead = min(length, fileSize - start, 256 * 1024 * 1024)
+            try? fh.seek(toOffset: UInt64(start))
+            var data = Data()
+            var remaining = toRead
+            while remaining > 0 {
+                let chunk = fh.readData(ofLength: Int(min(remaining, 4 * 1024 * 1024)))
+                if chunk.isEmpty { break }
+                data.append(chunk)
+                remaining -= Int64(chunk.count)
             }
-            _ = diskStart
-            entries.append(ZipEntryInfo(
-                nameBytes: nameBytes, method: method, actualMethod: actualMethod,
-                flags: flags, crc: crc, compressedSize: comp, uncompressedSize: uncomp,
-                localHeaderOffset: localOffset, versionMadeBy: versionMadeBy,
-                externalAttrs: externalAttrs))
-            p = nameStart + nameLen + extraLen + commentLen
+            return data
         }
-        return ZipDiagnostic(entries: entries, totalEntries: totalEntries,
-                             isZip64: isZip64, prependedOffset: prepended,
+        func parseEntries(cd: Data) -> [ZipEntryInfo] {
+            var entries: [ZipEntryInfo] = []
+            var p = 0
+            while p + 46 <= cd.count {
+                guard u32(cd, p) == 0x02014b50 else { break }
+                let versionMadeBy = u16(cd, p + 4)
+                let flags = u16(cd, p + 8)
+                let method = u16(cd, p + 10)
+                let crc = u32(cd, p + 16)
+                var comp = Int64(u32(cd, p + 20))
+                var uncomp = Int64(u32(cd, p + 24))
+                let nameLen = Int(u16(cd, p + 28))
+                let extraLen = Int(u16(cd, p + 30))
+                let commentLen = Int(u16(cd, p + 32))
+                var diskStart = UInt32(u16(cd, p + 34))
+                let externalAttrs = u32(cd, p + 38)
+                var localOffset = Int64(u32(cd, p + 42))
+                let nameStart = p + 46
+                guard nameStart + nameLen + extraLen + commentLen <= cd.count else { break }
+                let nameBytes = cd.subdata(in: nameStart..<(nameStart + nameLen))
+                let extra = cd.subdata(in: (nameStart + nameLen)..<(nameStart + nameLen + extraLen))
+                var actualMethod = method
+                var q = 0
+                while q + 4 <= extra.count {
+                    let tag = u16(extra, q)
+                    let len = Int(u16(extra, q + 2))
+                    let body = q + 4
+                    guard body + len <= extra.count else { break }
+                    if tag == 0x0001 {
+                        var r = body
+                        if uncomp == 0xFFFFFFFF, r + 8 <= body + len { uncomp = Int64(u64(extra, r)); r += 8 }
+                        if comp == 0xFFFFFFFF, r + 8 <= body + len { comp = Int64(u64(extra, r)); r += 8 }
+                        if localOffset == 0xFFFFFFFF, r + 8 <= body + len { localOffset = Int64(u64(extra, r)); r += 8 }
+                        if diskStart == 0xFFFF, r + 4 <= body + len { diskStart = u32(extra, r) }
+                    } else if tag == 0x9901, len >= 7 {
+                        actualMethod = u16(extra, body + 5)
+                    }
+                    q = body + len
+                }
+                _ = diskStart
+                entries.append(ZipEntryInfo(
+                    nameBytes: nameBytes, method: method, actualMethod: actualMethod,
+                    flags: flags, crc: crc, compressedSize: comp, uncompressedSize: uncomp,
+                    localHeaderOffset: localOffset, versionMadeBy: versionMadeBy,
+                    externalAttrs: externalAttrs))
+                p = nameStart + nameLen + extraLen + commentLen
+            }
+            return entries
+        }
+        var candidates: [Int64] = []
+        for c in [cdOffset + max(naivePrepended, 0), cdOffset, eocdAbs - cdSize] {
+            if c >= 0, c < fileSize, !candidates.contains(c) { candidates.append(c) }
+        }
+        var bestEntries: [ZipEntryInfo] = []
+        var bestStart: Int64? = nil
+        for c in candidates {
+            let parsed = parseEntries(cd: readRegion(start: c, length: max(cdSize, 46)))
+            if parsed.count > bestEntries.count {
+                bestEntries = parsed
+                bestStart = c
+            }
+            if Int64(bestEntries.count) == totalEntries { break }
+        }
+        if bestEntries.isEmpty {
+            // Last resort: scan for central-directory signatures in the
+            // region before EOCD and parse from each plausible start.
+            let regionStart = max(0, eocdAbs - max(cdSize, 0) - 1024 * 1024)
+            let region = readRegion(start: regionStart, length: eocdAbs - regionStart)
+            var i = 0
+            var attempts = 0
+            while i + 4 <= region.count, attempts < 64 {
+                if u32(region, i) == 0x02014b50 {
+                    attempts += 1
+                    let parsed = parseEntries(cd: region.subdata(in: i..<region.count))
+                    if parsed.count > bestEntries.count {
+                        bestEntries = parsed
+                        bestStart = regionStart + Int64(i)
+                    }
+                    if Int64(bestEntries.count) == totalEntries { break }
+                }
+                i += 1
+            }
+        }
+        let effectivePrepended = bestStart.map { $0 - cdOffset } ?? naivePrepended
+        return ZipDiagnostic(entries: bestEntries, totalEntries: totalEntries,
+                             isZip64: isZip64, prependedOffset: effectivePrepended,
                              diskNumber: diskNumber)
     }
 }
@@ -335,6 +390,74 @@ enum ZipRenameFix {
             log("已按 \(ZipEncoding.label(for: encoding)) 修正 \(renamed) 个乱码文件名")
         }
         return renamed
+    }
+
+    /// Fallback that needs no central directory: walk the extracted tree,
+    /// re-encode each non-ASCII name component as CP437 to recover the
+    /// original bytes, decode with the target encoding, rename. Names
+    /// that are already correct CJK cannot be CP437-encoded, so they are
+    /// left untouched. Deepest first.
+    static func renameByScanningDest(dest: URL, encoding: UInt,
+                                     log: (String) -> Void) -> Int {
+        if encoding == String.Encoding.utf8.rawValue { return 0 }
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(at: dest,
+                                             includingPropertiesForKeys: nil) else { return 0 }
+        var urls: [URL] = []
+        for case let url as URL in enumerator { urls.append(url) }
+        urls.sort { $0.pathComponents.count > $1.pathComponents.count }
+        var renamed = 0
+        for url in urls {
+            let name = url.lastPathComponent
+            guard name.unicodeScalars.contains(where: { $0.value >= 0x80 }),
+                  let bytes = (name as NSString).data(using: ZipEncoding.cp437,
+                                                      allowLossyConversion: false),
+                  bytes.contains(where: { $0 >= 0x80 }),
+                  let correct = ZipEncoding.decode(bytes, encoding: encoding),
+                  correct != name,
+                  !correct.contains("/"),
+                  correct.unicodeScalars.contains(where: {
+                      (0x4E00...0x9FFF).contains($0.value) || (0x3040...0x30FF).contains($0.value)
+                  }) else { continue }
+            let toURL = url.deletingLastPathComponent().appendingPathComponent(correct)
+            guard fm.fileExists(atPath: url.path),
+                  !fm.fileExists(atPath: toURL.path) else { continue }
+            do {
+                try fm.moveItem(at: url, to: toURL)
+                renamed += 1
+            } catch {
+                log("改名失败 \(name) -> \(correct): \(error.localizedDescription)")
+            }
+        }
+        if renamed > 0 {
+            log("已按 \(ZipEncoding.label(for: encoding)) 扫描修正 \(renamed) 个乱码文件名")
+        }
+        return renamed
+    }
+
+    /// Auto-detect from the extracted mojibake names themselves (used when
+    /// the central directory gave no samples), then rename if non-UTF8.
+    static func detectAndRenameFromDest(dest: URL, log: (String) -> Void) -> Int {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(at: dest,
+                                             includingPropertiesForKeys: nil) else { return 0 }
+        var samples: [Data] = []
+        for case let url as URL in enumerator {
+            let name = url.lastPathComponent
+            if name.unicodeScalars.contains(where: { $0.value >= 0x80 }),
+               let bytes = (name as NSString).data(using: ZipEncoding.cp437,
+                                                   allowLossyConversion: false),
+               bytes.contains(where: { $0 >= 0x80 }) {
+                samples.append(bytes)
+            }
+        }
+        guard let detected = ZipEncoding.detect(nameBytesList: samples) else {
+            log("ZIP 文件名编码判断: 失败（解压结果里也没有可判断的乱码文件名样本）")
+            return 0
+        }
+        log("ZIP 文件名编码判断（按解压后乱码名）: \(ZipEncoding.label(for: detected))")
+        if detected == String.Encoding.utf8.rawValue { return 0 }
+        return renameByScanningDest(dest: dest, encoding: detected, log: log)
     }
 }
 
