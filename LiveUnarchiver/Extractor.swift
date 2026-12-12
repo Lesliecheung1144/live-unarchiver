@@ -213,30 +213,10 @@ final class Extractor {
 
     // MARK: - ZIP (SSZipArchive / minizip-ng: AES + traditional password, zip64, streaming)
 
-    private final class ZipDelegate: NSObject, SSZipArchiveDelegate {
-        let session: ExtractSession
-        init(session: ExtractSession) { self.session = session }
-        func zipArchiveShouldUnzipFile(atIndex fileIndex: Int, totalFiles: Int,
-                                       archivePath: String, fileInfo: unz_file_info) -> Bool {
-            !session.cancelled
-        }
-        func zipArchiveProgressEvent(_ loaded: UInt64, total: UInt64) {
-            if total > 0 {
-                session.progress(Double(loaded) / Double(total),
-                                 "ZIP \(ByteCountFormatter.string(fromByteCount: Int64(loaded), countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file))")
-            }
-        }
-    }
-
     private func extractZip(archive: ArchiveEntry, dest: URL, password: String) throws {
         if archive.name.lowercased().hasSuffix(".zip.001") {
             session.log("分卷 ZIP：尝试打开第一卷（SSZipArchive 对分卷支持有限，失败请反馈）")
         }
-        if let payload = try? SSZipArchive.payloadSizeForArchive(atPath: archive.url.path) {
-            session.log("ZIP 解压后约 \(ByteCountFormatter.string(fromByteCount: payload.int64Value, countStyle: .file))")
-            warnIfNotEnough(payload: payload.int64Value, outputFolder: dest.deletingLastPathComponent())
-        }
-        let delegate = ZipDelegate(session: session)
         var completionError: Error?
         let ok = try SSZipArchive.unzipFile(
             atPath: archive.url.path,
@@ -246,7 +226,7 @@ final class Extractor {
             symlinksValidWithin: dest.path,
             nestedZipLevel: 0,
             password: password,
-            delegate: delegate,
+            delegate: nil,
             progressHandler: { [session] entry, _, entryNumber, total in
                 if total > 0 {
                     session.progress(Double(entryNumber) / Double(total), "ZIP \(entryNumber)/\(total) \(entry)")
