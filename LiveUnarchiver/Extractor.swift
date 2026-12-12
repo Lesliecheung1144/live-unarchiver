@@ -214,8 +214,30 @@ final class Extractor {
     // MARK: - ZIP (SSZipArchive / minizip-ng: AES + traditional password, zip64, streaming)
 
     private func extractZip(archive: ArchiveEntry, dest: URL, password: String) throws {
-        let ok = SSZipArchive.unzipFile(atPath: archive.url.path, toDestination: dest.path)
-        if !ok { throw ExtractError.message("ZIP 解压失败") }
+        if archive.name.lowercased().hasSuffix(".zip.001") {
+            session.log("分卷 ZIP：尝试打开第一卷（SSZipArchive 对分卷支持有限，失败请反馈）")
+        }
+        var completionError: Error?
+        let ok = SSZipArchive.unzipFile(
+            atPath: archive.url.path,
+            toDestination: dest.path,
+            overwrite: false,
+            password: password,
+            progressHandler: { [session] entry, _, entryNumber, total in
+                if total > 0 {
+                    session.progress(Double(entryNumber) / Double(total), "ZIP \(entryNumber)/\(total) \(entry)")
+                }
+            },
+            completionHandler: { _, _, error in
+                completionError = error
+            })
+        if session.cancelled {
+            throw ExtractError.message("已取消（ZIP 无法中途中断，已解出的文件保留）")
+        }
+        if !ok {
+            let detail = completionError?.localizedDescription ?? "未知错误（密码错误或文件损坏/分卷不完整时常见）"
+            throw ExtractError.message("ZIP 解压失败: \(detail)")
+        }
     }
 
     private func extractRar(archive: ArchiveEntry, dest: URL, password: String) throws {
