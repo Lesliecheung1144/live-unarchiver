@@ -331,50 +331,63 @@ struct DocumentPicker: UIViewControllerRepresentable {
     }
 }
 
-// MARK: - Shared bits
+// MARK: - Views (conservative SwiftUI, iOS 16)
 
 struct IconBadge: View {
     let systemName: String
     let color: Color
     var body: some View {
-        Image(systemName: systemName)
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: 30, height: 30)
-            .background(color, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        ZStack {
+            RoundedRectangle(cornerRadius: 7).fill(color).frame(width: 30, height: 30)
+            Image(systemName: systemName).font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
+        }
     }
 }
 
 func formatColor(_ format: ArchiveFormat) -> Color {
     switch format {
-    case .zip: return .blue
-    case .rar: return .orange
-    case .sevenZ: return .purple
+    case .zip: return Color.blue
+    case .rar: return Color.orange
+    case .sevenZ: return Color.purple
     }
 }
 
-struct EmptyStateView: View {
-    let systemName: String
+struct FolderRow: View {
     let title: String
-    let message: String
+    let subtitle: String
+    let systemName: String
+    let color: Color
     var body: some View {
-        VStack(spacing: 10) {
-            Image(systemName: systemName)
-                .font(.system(size: 44, weight: .light))
-                .foregroundStyle(.secondary)
-            Text(title).font(.headline)
-            Text(message)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+        HStack(spacing: 12) {
+            IconBadge(systemName: systemName, color: color)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).foregroundColor(.primary)
+                Text(subtitle).font(.footnote).foregroundColor(.secondary).lineLimit(1)
+            }
+            Spacer()
+            Image(systemName: "chevron.right").font(.footnote).foregroundColor(.secondary)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 36)
-        .listRowBackground(Color.clear)
     }
 }
 
-// MARK: - Extract tab
+struct ArchiveRow: View {
+    let item: ArchiveEntry
+    var body: some View {
+        HStack(spacing: 12) {
+            IconBadge(systemName: "archivebox.fill", color: formatColor(item.format))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.name).foregroundColor(.primary).lineLimit(2)
+                Text(item.format.label + " · " + item.sizeText).font(.footnote).foregroundColor(.secondary)
+            }
+            Spacer()
+            if item.isFirstVolume {
+                Image(systemName: "chevron.right").font(.footnote).foregroundColor(.secondary)
+            } else {
+                Text("后续分卷").font(.caption2).foregroundColor(.secondary)
+            }
+        }
+    }
+}
 
 struct ExtractTab: View {
     @ObservedObject var model: Model
@@ -384,49 +397,29 @@ struct ExtractTab: View {
     @State private var showVolumeHint = false
 
     var body: some View {
-        NavigationStack {
+        NavigationView {
             List {
-                Section {
-                    Button { showInputPicker = true } label: {
-                        HStack(spacing: 12) {
-                            IconBadge(systemName: "folder.fill", color: .blue)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("输入文件夹").foregroundStyle(.primary)
-                                Text(model.hasInputFolder ? model.inputFolderName : "点选压缩包所在文件夹")
-                                    .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-                        }
+                Section(header: Text("文件夹")) {
+                    Button(action: { showInputPicker = true }) {
+                        FolderRow(title: "输入文件夹",
+                                  subtitle: model.hasInputFolder ? model.inputFolderName : "点选压缩包所在文件夹",
+                                  systemName: "folder.fill", color: Color.blue)
                     }
-                    Button { showOutputPicker = true } label: {
-                        HStack(spacing: 12) {
-                            IconBadge(systemName: "folder.badge.plus", color: .green)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("输出目录").foregroundStyle(.primary)
-                                Text(model.hasOutputFolder ? model.outputFolderName : "点选解压结果放哪里")
-                                    .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-                        }
+                    Button(action: { showOutputPicker = true }) {
+                        FolderRow(title: "输出目录",
+                                  subtitle: model.hasOutputFolder ? model.outputFolderName : "点选解压结果放哪里",
+                                  systemName: "folder.badge.plus", color: Color.green)
                     }
-                } footer: {
                     Text("结果放进输出目录下以压缩包命名的子文件夹，不进 app 容器。LiveContainer 里请开启「修复文件导入」。")
+                        .font(.footnote).foregroundColor(.secondary)
                 }
-
-                Section("压缩包（\(model.archives.count)）") {
+                Section(header: Text("压缩包（\(model.archives.count)）")) {
                     if model.archives.isEmpty {
-                        EmptyStateView(systemName: "archivebox",
-                                       title: model.hasInputFolder ? "没有压缩包" : "还没选输入文件夹",
-                                       message: model.hasInputFolder
-                                           ? "这个文件夹里没有 zip / rar / 7z 文件"
-                                           : "先选压缩包所在的文件夹，分卷包的所有分卷要放在同一个文件夹里")
+                        Text(model.hasInputFolder ? "这个文件夹里没有 zip / rar / 7z 文件" : "先选压缩包所在的文件夹，分卷包的所有分卷要放在同一个文件夹里")
+                            .foregroundColor(.secondary)
                     }
                     ForEach(model.archives) { item in
-                        Button {
+                        Button(action: {
                             if item.isFirstVolume {
                                 model.selectedID = item.id
                                 model.lastResult = nil
@@ -434,53 +427,23 @@ struct ExtractTab: View {
                             } else {
                                 showVolumeHint = true
                             }
-                        } label: {
-                            HStack(spacing: 12) {
-                                IconBadge(systemName: "archivebox.fill", color: formatColor(item.format))
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(item.name).foregroundStyle(.primary).lineLimit(2)
-                                    Text("\(item.format.label) · \(item.sizeText)")
-                                        .font(.footnote).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if !item.isFirstVolume {
-                                    Text("后续分卷")
-                                        .font(.caption2.weight(.medium))
-                                        .padding(.horizontal, 7).padding(.vertical, 3)
-                                        .background(Color.secondary.opacity(0.15), in: Capsule())
-                                        .foregroundStyle(.secondary)
-                                } else {
-                                    Image(systemName: "chevron.right")
-                                        .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-                                }
-                            }
+                        }) {
+                            ArchiveRow(item: item)
                         }
                         .disabled(model.isExtracting)
                     }
                 }
-
-                Section {
-                    DisclosureGroup("本次日志") {
-                        ForEach(Array(model.log.enumerated()), id: \.offset) { _, line in
-                            Text(line)
-                                .font(.system(.footnote, design: .monospaced))
-                                .textSelection(.enabled)
-                        }
+                Section(header: Text("本次日志")) {
+                    ForEach(Array(model.log.enumerated()), id: \.offset) { pair in
+                        Text(pair.element).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
                     }
                 }
             }
+            .listStyle(.insetGrouped)
             .navigationTitle("解压")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        model.listArchives()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .disabled(!model.hasInputFolder || model.isExtracting)
-                    .accessibilityLabel("重新列出压缩包")
-                }
-            }
+            .navigationBarItems(trailing: Button(action: { model.listArchives() }) {
+                Image(systemName: "arrow.clockwise")
+            }.disabled(!model.hasInputFolder || model.isExtracting))
             .sheet(isPresented: $showInputPicker) {
                 DocumentPicker { model.pickedInputFolder($0) }
             }
@@ -488,61 +451,39 @@ struct ExtractTab: View {
                 DocumentPicker { model.pickedOutputFolder($0) }
             }
             .sheet(item: $sheetArchive) { archive in
-                ExtractSheet(model: model, archive: archive) {
-                    showOutputPicker = true
-                }
-                .presentationDetents([.medium, .large])
-                .interactiveDismissDisabled(model.isExtracting)
+                ExtractSheet(model: model, archive: archive)
             }
-            .alert("这是后续分卷", isPresented: $showVolumeHint) {
-                Button("好", role: .cancel) {}
-            } message: {
-                Text("分卷包请选第一卷（.001 / .part1.rar / .rar）解压，其余分卷放在同一个文件夹里即可。")
+            .alert(isPresented: $showVolumeHint) {
+                Alert(title: Text("这是后续分卷"),
+                      message: Text("分卷包请选第一卷（.001 / .part1.rar / .rar）解压，其余分卷放在同一个文件夹里即可。"),
+                      dismissButton: .default(Text("好")))
             }
         }
+        .navigationViewStyle(.stack)
     }
 }
 
 struct ExtractSheet: View {
     @ObservedObject var model: Model
     let archive: ArchiveEntry
-    let onPickOutput: () -> Void
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.presentationMode) private var presentationMode
 
     var body: some View {
-        NavigationStack {
+        NavigationView {
             List {
                 Section {
+                    ArchiveRow(item: archive)
                     HStack(spacing: 12) {
-                        IconBadge(systemName: "archivebox.fill", color: formatColor(archive.format))
+                        IconBadge(systemName: "folder.badge.plus", color: Color.green)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(archive.name).lineLimit(2)
-                            Text("\(archive.format.label) · \(archive.sizeText)")
-                                .font(.footnote).foregroundStyle(.secondary)
+                            Text("输出目录")
+                            Text(model.hasOutputFolder ? model.outputFolderName : "未选择，请先关闭面板在解压页选择")
+                                .font(.footnote).foregroundColor(.secondary).lineLimit(1)
                         }
                     }
-                    Button {
-                        dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { onPickOutput() }
-                    } label: {
-                        HStack(spacing: 12) {
-                            IconBadge(systemName: "folder.badge.plus", color: .green)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("输出目录").foregroundStyle(.primary)
-                                Text(model.hasOutputFolder ? model.outputFolderName : "未选择，点这里选")
-                                    .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
-                        }
-                    }
-                    .disabled(model.isExtracting)
                 }
-
-                Section {
+                Section(header: Text("选项")) {
                     SecureField("密码（没有就留空）", text: $model.password)
-                        .textContentType(.password)
                         .disabled(model.isExtracting)
                     if archive.format == .zip {
                         Picker("ZIP 文件名编码", selection: $model.zipEncodingOption) {
@@ -552,103 +493,103 @@ struct ExtractSheet: View {
                         }
                         .disabled(model.isExtracting)
                     }
-                } footer: {
                     if model.password.isEmpty && !model.commonPasswords.isEmpty {
                         Text("密码留空时，会自动尝试设置里的 \(model.commonPasswords.count) 个常用密码。")
+                            .font(.footnote).foregroundColor(.secondary)
                     }
                 }
-
                 if model.isExtracting {
-                    Section {
-                        VStack(alignment: .leading, spacing: 8) {
-                            ProgressView(value: model.progress)
-                            HStack {
-                                Text(model.progressText)
-                                    .font(.footnote).foregroundStyle(.secondary).lineLimit(2)
-                                Spacer()
-                                Text("\(Int(model.progress * 100))%")
-                                    .font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                    Section(header: Text("解压中")) {
+                        ProgressView(value: model.progress)
+                        HStack {
+                            Text(model.progressText).font(.footnote).foregroundColor(.secondary).lineLimit(2)
+                            Spacer()
+                            Text("\(Int(model.progress * 100))%").font(.footnote).foregroundColor(.secondary)
+                        }
+                        Button(action: { model.cancelExtraction() }) {
+                            Text("取消解压").foregroundColor(.red)
+                        }
+                        Text("解压时请保持 app 在前台，大文件需要一些时间。")
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                } else {
+                    if let result = model.lastResult {
+                        Section {
+                            HStack(spacing: 10) {
+                                Image(systemName: result.success ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                    .foregroundColor(result.success ? Color.green : Color.red)
+                                Text(result.message)
                             }
                         }
-                        Button("取消解压", role: .destructive) { model.cancelExtraction() }
-                    } footer: {
-                        Text("解压时请保持 app 在前台，大文件需要一些时间。")
                     }
-                } else if let result = model.lastResult {
                     Section {
-                        Label {
-                            Text(result.message)
-                        } icon: {
-                            Image(systemName: result.success ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                .foregroundStyle(result.success ? Color.green : Color.red)
-                        }
-                    }
-                }
-
-                if !model.isExtracting {
-                    Section {
-                        Button {
-                            model.startExtraction()
-                        } label: {
-                            Text("开始解压")
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
+                        Button(action: { model.startExtraction() }) {
+                            Text("开始解压").font(.headline).frame(maxWidth: .infinity)
                         }
                         .disabled(!model.hasOutputFolder)
                     }
                 }
             }
+            .listStyle(.insetGrouped)
             .navigationTitle("解压")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                        .disabled(model.isExtracting)
-                }
-            }
+            .navigationBarItems(leading: Button("关闭") {
+                presentationMode.wrappedValue.dismiss()
+            }.disabled(model.isExtracting))
         }
+        .navigationViewStyle(.stack)
     }
 }
-
-// MARK: - History tab
 
 struct HistoryTab: View {
     @ObservedObject var model: Model
 
     var body: some View {
-        NavigationStack {
+        NavigationView {
             List {
                 if model.history.isEmpty {
-                    EmptyStateView(systemName: "clock.arrow.circlepath",
-                                   title: "还没有解压记录",
-                                   message: "解压过的压缩包会记录在这里，点开可以看当次日志")
+                    Text("还没有解压记录。解压过的压缩包会记录在这里，点开可以看当次日志。")
+                        .foregroundColor(.secondary)
                 }
                 ForEach(model.history) { record in
-                    NavigationLink {
-                        HistoryDetail(record: record)
-                    } label: {
+                    NavigationLink(destination: HistoryDetail(record: record)) {
                         HStack(spacing: 12) {
                             Image(systemName: record.success ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                .foregroundStyle(record.success ? Color.green : Color.red)
-                                .font(.title3)
+                                .foregroundColor(record.success ? Color.green : Color.red)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(record.archiveName).lineLimit(1)
-                                Text("\(record.formatLabel) · \(record.date.formatted(date: .abbreviated, time: .shortened))")
-                                    .font(.footnote).foregroundStyle(.secondary)
+                                Text(record.formatLabel + " · " + dateText(record.date))
+                                    .font(.footnote).foregroundColor(.secondary)
                             }
                         }
                     }
                 }
-                .onDelete { model.deleteHistory(at: $0) }
+                .onDelete { offsets in model.deleteHistory(at: offsets) }
             }
+            .listStyle(.insetGrouped)
             .navigationTitle("历史")
-            .toolbar {
-                if !model.history.isEmpty {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("清空", role: .destructive) { model.clearHistory() }
-                    }
-                }
-            }
+            .navigationBarItems(trailing: Button("清空") { model.clearHistory() }
+                .disabled(model.history.isEmpty))
+        }
+        .navigationViewStyle(.stack)
+    }
+}
+
+func dateText(_ date: Date) -> String {
+    let df = DateFormatter()
+    df.dateStyle = .medium
+    df.timeStyle = .short
+    return df.string(from: date)
+}
+
+struct InfoRow: View {
+    let title: String
+    let value: String
+    var body: some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(value).foregroundColor(.secondary).multilineTextAlignment(.trailing)
         }
     }
 }
@@ -659,71 +600,64 @@ struct HistoryDetail: View {
     var body: some View {
         List {
             Section {
-                LabeledContent("压缩包", value: record.archiveName)
-                LabeledContent("格式", value: record.formatLabel)
-                LabeledContent("时间", value: record.date.formatted(date: .abbreviated, time: .standard))
-                LabeledContent("结果", value: record.success ? "成功" : "失败")
+                InfoRow(title: "压缩包", value: record.archiveName)
+                InfoRow(title: "格式", value: record.formatLabel)
+                InfoRow(title: "时间", value: dateText(record.date))
+                InfoRow(title: "结果", value: record.success ? "成功" : "失败")
                 if !record.outputName.isEmpty {
-                    LabeledContent("输出文件夹", value: record.outputName)
+                    InfoRow(title: "输出文件夹", value: record.outputName)
                 }
-                Text(record.message).font(.footnote).foregroundStyle(.secondary)
+                Text(record.message).font(.footnote).foregroundColor(.secondary)
             }
-            Section("日志") {
+            Section(header: Text("日志")) {
                 if record.logLines.isEmpty {
-                    Text("无日志").foregroundStyle(.secondary)
+                    Text("无日志").foregroundColor(.secondary)
                 }
-                ForEach(Array(record.logLines.enumerated()), id: \.offset) { _, line in
-                    Text(line)
-                        .font(.system(.footnote, design: .monospaced))
-                        .textSelection(.enabled)
+                ForEach(Array(record.logLines.enumerated()), id: \.offset) { pair in
+                    Text(pair.element).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
                 }
             }
         }
+        .listStyle(.insetGrouped)
         .navigationTitle("解压记录")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
 
-// MARK: - Settings tab
-
 struct SettingsTab: View {
     @ObservedObject var model: Model
     @State private var newPassword = ""
 
-    private var versionText: String {
+    var versionText: String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
-        return build.isEmpty ? version : "\(version) (\(build))"
+        return build.isEmpty ? version : version + " (" + build + ")"
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationView {
             List {
-                Section {
+                Section(header: Text("解压")) {
                     Picker("ZIP 文件名编码", selection: $model.zipEncodingOption) {
                         ForEach(ZipNameEncodingOption.allCases) { option in
                             Text(option.label).tag(option)
                         }
                     }
-                } header: {
-                    Text("解压")
-                } footer: {
                     Text("默认「自动」会判断 UTF-8 / GBK / Shift-JIS / Big5。中文名乱码时可手动指定。")
+                        .font(.footnote).foregroundColor(.secondary)
                 }
-
-                Section {
-                    ForEach(Array(model.commonPasswords.enumerated()), id: \.offset) { _, password in
+                Section(header: Text("常用密码（\(model.commonPasswords.count)/5）")) {
+                    ForEach(Array(model.commonPasswords.enumerated()), id: \.offset) { pair in
                         HStack(spacing: 12) {
-                            IconBadge(systemName: "key.fill", color: .orange)
-                            Text(String(repeating: "•", count: min(max(password.count, 4), 16)))
-                                .foregroundStyle(.secondary)
+                            IconBadge(systemName: "key.fill", color: Color.orange)
+                            Text(String(repeating: "•", count: min(max(pair.element.count, 4), 16)))
+                                .foregroundColor(.secondary)
                         }
                     }
-                    .onDelete { model.removeCommonPasswords(at: $0) }
+                    .onDelete { offsets in model.removeCommonPasswords(at: offsets) }
                     if model.commonPasswords.count < 5 {
                         HStack {
                             SecureField("添加常用密码", text: $newPassword)
-                                .textContentType(.password)
                             Button("添加") {
                                 model.addCommonPassword(newPassword)
                                 newPassword = ""
@@ -731,25 +665,22 @@ struct SettingsTab: View {
                             .disabled(newPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
-                } header: {
-                    Text("常用密码（\(model.commonPasswords.count)/5）")
-                } footer: {
                     Text("只保存在本机 app 内，不上传不同步。解压时密码留空会自动尝试（最多 5 个），左滑可删除。")
+                        .font(.footnote).foregroundColor(.secondary)
                 }
-
-                Section("关于") {
-                    LabeledContent("版本", value: versionText)
-                    LabeledContent("支持格式", value: "zip / rar / 7z")
+                Section(header: Text("关于")) {
+                    InfoRow(title: "版本", value: versionText)
+                    InfoRow(title: "支持格式", value: "zip / rar / 7z")
                     Text("在 LiveContainer 里使用时，请为本 app 开启「修复文件导入」，否则选不了文件夹。")
-                        .font(.footnote).foregroundStyle(.secondary)
+                        .font(.footnote).foregroundColor(.secondary)
                 }
             }
+            .listStyle(.insetGrouped)
             .navigationTitle("设置")
         }
+        .navigationViewStyle(.stack)
     }
 }
-
-// MARK: - Root
 
 struct ContentView: View {
     @StateObject private var model = Model()
@@ -765,7 +696,3 @@ struct ContentView: View {
         }
     }
 }
-
-// v0.3.0 native UI + icon
-
-// v0.3.0
