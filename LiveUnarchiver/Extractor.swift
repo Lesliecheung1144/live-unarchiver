@@ -249,7 +249,7 @@ final class Extractor {
             overwrite: false,
             symlinksValidWithin: dest.path,
             nestedZipLevel: 0,
-            password: password.isEmpty ? nil : password,
+            password: password,
             delegate: delegate,
             progressHandler: { [session] entry, _, entryNumber, total in
                 if total > 0 {
