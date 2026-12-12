@@ -245,23 +245,6 @@ final class Extractor {
     private func extractRar(archive: ArchiveEntry, dest: URL, password: String) throws {
         let rar = try URKArchive(path: archive.url.path)
         rar.password = password.isEmpty ? nil : password
-        // Pre-check entry paths + total size before writing anything.
-        var payload: Int64 = 0
-        if let infos = try? rar.listFileInfo() {
-            for info in infos {
-                if !PathSafety.isSafe(info.filename) {
-                    throw ExtractError.message("RAR 内有不安全路径，已中止: \(info.filename)")
-                }
-                payload += info.uncompressedSize
-            }
-            session.log("RAR 共 \(infos.count) 项，解压后约 \(ByteCountFormatter.string(fromByteCount: payload, countStyle: .file))")
-            warnIfNotEnough(payload: payload, outputFolder: dest.deletingLastPathComponent())
-        } else {
-            session.log("RAR 文件列表读取失败（可能是加密文件名且密码不对），仍尝试解压")
-        }
-        if let volumes = try? rar.listVolumeURLs(), volumes.count > 1 {
-            session.log("RAR 分卷共 \(volumes.count) 卷")
-        }
         let progress = Progress(totalUnitCount: 100)
         rar.progress = progress
         session.rarProgress = progress
