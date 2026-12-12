@@ -15,6 +15,7 @@ final class Model: ObservableObject {
     @Published var archives: [ArchiveEntry] = []
     @Published var selectedID: String?
     @Published var password: String = ""
+    @Published var zipEncodingOption: ZipNameEncodingOption = .auto
     @Published var isExtracting = false
     @Published var progress: Double = 0
     @Published var progressText: String = ""
@@ -37,7 +38,7 @@ final class Model: ObservableObject {
             self?.outputFolderURL = url
             self?.outputFolderPath = url.path
         }
-        addLog("LiveUnarchiver v0.2（zip / rar / 7z）")
+        addLog("LiveUnarchiver v0.2.1（zip / rar / 7z，ZIP 编码判断+备用解压器）")
         addLog("LiveContainer 里请确认已开启「修复文件导入」")
     }
 
@@ -146,6 +147,7 @@ final class Model: ObservableObject {
         progressText = "准备中…"
         UIApplication.shared.isIdleTimerDisabled = true
         let password = self.password
+        let zipEncodingOption = self.zipEncodingOption
         let session = ExtractSession(
             onLog: { [weak self] s in self?.addLog(s) },
             onProgress: { [weak self] fraction, text in
@@ -165,7 +167,8 @@ final class Model: ObservableObject {
             }
             do {
                 let dest = try Extractor(session: session).extract(
-                    archive: archive, inputFolder: input, outputFolder: output, password: password)
+                    archive: archive, inputFolder: input, outputFolder: output, password: password,
+                    zipEncodingOption: zipEncodingOption)
                 self?.addLog("✅ 解压完成: \(dest.lastPathComponent)（在输出目录里）")
             } catch {
                 self?.addLog("❌ \(error.localizedDescription)")
@@ -252,6 +255,12 @@ struct ContentView: View {
                 Section("4. 解压") {
                     SecureField("密码（没有就留空）", text: $model.password)
                         .disabled(model.isExtracting)
+                    Picker("ZIP 文件名编码", selection: $model.zipEncodingOption) {
+                        ForEach(ZipNameEncodingOption.allCases) { option in
+                            Text(option.label).tag(option)
+                        }
+                    }
+                    .disabled(model.isExtracting)
                     if model.isExtracting {
                         ProgressView(value: model.progress)
                         Text(model.progressText).font(.footnote).foregroundColor(.secondary)
