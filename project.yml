@@ -3,12 +3,19 @@ options:
   bundleIdPrefix: com.leslie
   deploymentTarget:
     iOS: "16.0"
+packages:
+  ZipArchive:
+    url: https://github.com/ZipArchive/ZipArchive
+    exactVersion: 2.6.0
 targets:
   LiveUnarchiver:
     type: application
     platform: iOS
     sources:
       - LiveUnarchiver
+    dependencies:
+      - package: ZipArchive
+        product: ZipArchive
     info:
       path: LiveUnarchiver/Info.plist
       properties:
