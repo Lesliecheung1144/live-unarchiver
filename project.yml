@@ -10,6 +10,9 @@ packages:
   PLzmaSDK:
     url: https://github.com/OlehKulykov/PLzmaSDK
     revision: f5734f5c1ca53e8191123f535d5888722e1093e0
+  UnrarKit:
+    url: https://github.com/xiaotianhu/UnrarKit
+    branch: v2.11
 targets:
   LiveUnarchiver:
     type: application
@@ -21,6 +24,8 @@ targets:
         product: ZipArchive
       - package: PLzmaSDK
         product: PLzmaSDK-Static
+      - package: UnrarKit
+        product: UnrarKit
     info:
       path: LiveUnarchiver/Info.plist
       properties:
