@@ -174,7 +174,7 @@ final class Model: ObservableObject {
     }
 
     func removeCommonPasswords(at offsets: IndexSet) {
-        commonPasswords.remove(atOffsets: offsets)
+        for i in offsets.sorted(by: >) { commonPasswords.remove(at: i) }
         UserDefaults.standard.set(commonPasswords, forKey: "commonPasswords")
     }
 
@@ -193,7 +193,7 @@ final class Model: ObservableObject {
     }
 
     func deleteHistory(at offsets: IndexSet) {
-        history.remove(atOffsets: offsets)
+        for i in offsets.sorted(by: >) { history.remove(at: i) }
         saveHistory()
     }
 
@@ -286,19 +286,19 @@ final class Model: ObservableObject {
             if session.cancelled && !finalSuccess {
                 finalMessage = "已取消"
             }
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.isExtracting = false
-                self.session = nil
+            DispatchQueue.main.async { [weak self] in
+                guard let strongSelf = self else { return }
+                strongSelf.isExtracting = false
+                strongSelf.session = nil
                 UIApplication.shared.isIdleTimerDisabled = false
-                self.lastResult = ExtractionResult(success: finalSuccess, message: finalMessage)
-                let newLines = Array(self.log.prefix(max(0, self.log.count - logStartCount)).prefix(300))
+                strongSelf.lastResult = ExtractionResult(success: finalSuccess, message: finalMessage)
+                let newLines = Array(strongSelf.log.prefix(max(0, strongSelf.log.count - logStartCount)).prefix(300))
                 let record = HistoryRecord(
                     date: Date(), archiveName: archive.name, formatLabel: archive.format.label,
                     success: finalSuccess, outputName: outputName,
                     message: finalMessage, logLines: newLines)
-                self.history.insert(record, at: 0)
-                self.saveHistory()
+                strongSelf.history.insert(record, at: 0)
+                strongSelf.saveHistory()
             }
         }
     }
