@@ -38,7 +38,7 @@ final class Model: ObservableObject {
             self?.outputFolderURL = url
             self?.outputFolderPath = url.path
         }
-        addLog("LiveUnarchiver v0.2.2（zip / rar / 7z，ZIP 编码判断+备用解压器）")
+        addLog("LiveUnarchiver v0.2.3（zip / rar / 7z，ZIP 编码判断+备用解压器）")
         addLog("LiveContainer 里请确认已开启「修复文件导入」")
     }
 
