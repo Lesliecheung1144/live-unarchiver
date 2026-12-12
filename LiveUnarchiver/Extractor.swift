@@ -243,7 +243,9 @@ final class Extractor {
     }
 
     private func extractRar(archive: ArchiveEntry, dest: URL, password: String) throws {
-        _ = URKArchive.self
+        let rar = try URKArchive(path: archive.url.path)
+        rar.password = password.isEmpty ? nil : password
+        _ = rar
         throw ExtractError.message("RAR 诊断中")
     }
 
