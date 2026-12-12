@@ -13,6 +13,9 @@ packages:
   UnrarKit:
     url: https://github.com/xiaotianhu/UnrarKit
     branch: v2.11
+  zstd:
+    url: https://github.com/facebook/zstd
+    exactVersion: 1.6.0
 targets:
   LiveUnarchiver:
     type: application
@@ -26,6 +29,8 @@ targets:
         product: PLzmaSDK-Static
       - package: UnrarKit
         product: UnrarKit
+      - package: zstd
+        product: libzstd
     info:
       path: LiveUnarchiver/Info.plist
       properties:
@@ -64,8 +69,9 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.leslie.liveunarchiver
-        MARKETING_VERSION: "0.2.0"
-        CURRENT_PROJECT_VERSION: "2"
+        MARKETING_VERSION: "0.2.1"
+        CURRENT_PROJECT_VERSION: "3"
+        OTHER_LDFLAGS: ["$(inherited)", "-lbz2", "-lz"]
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGNING_ALLOWED: NO
