@@ -271,8 +271,8 @@ final class Extractor {
     // MARK: - RAR (UnrarKit / UnRAR: RAR4/RAR5, password, multivolume, NSProgress cancel)
 
     private func extractRar(archive: ArchiveEntry, dest: URL, password: String) throws {
-        let rar = try URKArchive(path: archive.url.path,
-                                 password: password.isEmpty ? nil : password)
+        let rar = try URKArchive(path: archive.url.path)
+        rar.password = password.isEmpty ? nil : password
         // Pre-check entry paths + total size before writing anything.
         var payload: Int64 = 0
         if let infos = try? rar.listFileInfo() {
