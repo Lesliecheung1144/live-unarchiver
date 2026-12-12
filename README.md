@@ -11,7 +11,7 @@ v0.2：选输入文件夹列压缩包，点选一个，选输出目录，解压�
 密码输入、进度、取消、剩余空间提示、防路径穿越、重名不覆盖。
 
 引擎：
-- ZIP: SSZipArchive (ZipArchive, minizip-ng) — AES/传统密码、zip64、流式写盘；分卷 ZIP 支持有限
+- ZIP: SSZipArchive (ZipArchive, minizip-ng) — AES/传统密码、zip64、流式写盘；分卷 ZIP 支持有限；ZIP 取消无法中途中断（解完当前包后提示已取消）
 - RAR: UnrarKit (UnRAR) — RAR4/RAR5、密码、分卷
 - 7z: PLzmaSDK — 加密/加密文件名、分卷、文件流、>4GB
 
