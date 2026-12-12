@@ -163,7 +163,8 @@ final class Extractor {
     func extract(archive: ArchiveEntry,
                  inputFolder: URL,
                  outputFolder: URL,
-                 password: String) throws -> URL {
+                 password: String,
+                 zipEncodingOption: ZipNameEncodingOption = .auto) throws -> URL {
         let fm = FileManager.default
         let base = ArchiveClassifier.baseName(for: archive.name, format: archive.format)
         var dest = outputFolder.appendingPathComponent(base, isDirectory: true)
@@ -179,7 +180,8 @@ final class Extractor {
 
         switch archive.format {
         case .zip:
-            try extractZip(archive: archive, dest: dest, password: password)
+            try extractZip(archive: archive, dest: dest, password: password,
+                           encodingOption: zipEncodingOption)
         case .rar:
             try extractRar(archive: archive, dest: dest, password: password)
         case .sevenZ:
@@ -215,10 +217,29 @@ final class Extractor {
 
     // MARK: - ZIP (SSZipArchive / minizip-ng: AES + traditional password, zip64, streaming)
 
-    private func extractZip(archive: ArchiveEntry, dest: URL, password: String) throws {
+    private func extractZip(archive: ArchiveEntry, dest: URL, password: String,
+                            encodingOption: ZipNameEncodingOption) throws {
         if archive.name.lowercased().hasSuffix(".zip.001") {
             session.log("分卷 ZIP：尝试打开第一卷（SSZipArchive 对分卷支持有限，失败请反馈）")
         }
+        // Diagnostic pass over the central directory (does not load the archive).
+        var diagnostic: ZipDiagnostic? = nil
+        var encoding = ZipEncoding.nsEncoding(for: encodingOption)
+            ?? String.Encoding.utf8.rawValue
+        do {
+            let diag = try ZipCentralDirectory.parse(url: archive.url)
+            diagnostic = diag
+            if encodingOption == .auto {
+                encoding = ZipEncoding.detect(entries: diag.entries)
+            }
+            for line in diag.logLines(encoding: encoding) { session.log(line) }
+            if encodingOption != .auto {
+                session.log("ZIP 文件名编码手动指定: \(encodingOption.label)")
+            }
+        } catch {
+            session.log("ZIP 诊断失败: \(error.localizedDescription)，继续尝试主解压器")
+        }
+
         var completionError: Error?
         let ok = SSZipArchive.unzipFile(
             atPath: archive.url.path,
@@ -236,9 +257,33 @@ final class Extractor {
         if session.cancelled {
             throw ExtractError.message("已取消（ZIP 无法中途中断，已解出的文件保留）")
         }
-        if !ok {
-            let detail = completionError?.localizedDescription ?? "未知错误（密码错误或文件损坏/分卷不完整时常见）"
-            throw ExtractError.message("ZIP 解压失败: \(detail)")
+        if ok {
+            if let diag = diagnostic {
+                _ = ZipRenameFix.renameMojibake(dest: dest, diagnostic: diag,
+                                                encoding: encoding) { [session] in session.log($0) }
+            }
+            return
+        }
+        let detail = completionError?.localizedDescription ?? "未知错误"
+        session.log("主解压器失败: \(detail)，尝试备用解压器（Store/Deflate/BZip2/LZMA/Zstandard/XZ）")
+        guard let diag = diagnostic else {
+            throw ExtractError.message("ZIP 解压失败: \(detail)（且中央目录诊断失败，无法用备用解压器）")
+        }
+        if !password.isEmpty || diag.encryptedCount > 0 {
+            throw ExtractError.message("ZIP 解压失败: \(detail)（加密条目 \(diag.encryptedCount) 个，备用解压器不支持加密；请确认密码）")
+        }
+        // Clear anything the failed attempt left behind, then extract ourselves.
+        if let items = try? FileManager.default.contentsOfDirectory(atPath: dest.path) {
+            for item in items {
+                try? FileManager.default.removeItem(at: dest.appendingPathComponent(item))
+            }
+        }
+        do {
+            try ZipFallbackExtractor(session: session).extract(
+                archiveURL: archive.url, dest: dest, diagnostic: diag, encoding: encoding)
+            session.log("备用解压器解压成功")
+        } catch {
+            throw ExtractError.message("ZIP 解压失败: 主解压器「\(detail)」；备用解压器「\(error.localizedDescription)」")
         }
     }
 
