@@ -331,7 +331,8 @@ struct DocumentPicker: UIViewControllerRepresentable {
     }
 }
 
-// MARK: - Views (conservative SwiftUI, iOS 16)
+// MARK: - Views (conservative SwiftUI, iOS 16; bodies split into small
+// structs so the type checker never sees one huge expression)
 
 struct IconBadge: View {
     let systemName: String
@@ -389,6 +390,65 @@ struct ArchiveRow: View {
     }
 }
 
+struct LogLinesView: View {
+    let lines: [String]
+    var body: some View {
+        ForEach(Array(lines.enumerated()), id: \.offset) { pair in
+            Text(pair.element).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
+        }
+    }
+}
+
+struct FolderSection: View {
+    @ObservedObject var model: Model
+    @Binding var showInputPicker: Bool
+    @Binding var showOutputPicker: Bool
+    var body: some View {
+        Section(header: Text("文件夹")) {
+            Button(action: { showInputPicker = true }) {
+                FolderRow(title: "输入文件夹",
+                          subtitle: model.hasInputFolder ? model.inputFolderName : "点选压缩包所在文件夹",
+                          systemName: "folder.fill", color: Color.blue)
+            }
+            Button(action: { showOutputPicker = true }) {
+                FolderRow(title: "输出目录",
+                          subtitle: model.hasOutputFolder ? model.outputFolderName : "点选解压结果放哪里",
+                          systemName: "folder.badge.plus", color: Color.green)
+            }
+            Text("结果放进输出目录下以压缩包命名的子文件夹，不进 app 容器。LiveContainer 里请开启「修复文件导入」。")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
+}
+
+struct ArchiveListSection: View {
+    @ObservedObject var model: Model
+    @Binding var sheetArchive: ArchiveEntry?
+    @Binding var showVolumeHint: Bool
+    var body: some View {
+        Section(header: Text("压缩包（\(model.archives.count)）")) {
+            if model.archives.isEmpty {
+                Text(model.hasInputFolder ? "这个文件夹里没有 zip / rar / 7z 文件" : "先选压缩包所在的文件夹，分卷包的所有分卷要放在同一个文件夹里")
+                    .foregroundColor(.secondary)
+            }
+            ForEach(model.archives) { item in
+                Button(action: {
+                    if item.isFirstVolume {
+                        model.selectedID = item.id
+                        model.lastResult = nil
+                        sheetArchive = item
+                    } else {
+                        showVolumeHint = true
+                    }
+                }) {
+                    ArchiveRow(item: item)
+                }
+                .disabled(model.isExtracting)
+            }
+        }
+    }
+}
+
 struct ExtractTab: View {
     @ObservedObject var model: Model
     @State private var showInputPicker = false
@@ -399,51 +459,17 @@ struct ExtractTab: View {
     var body: some View {
         NavigationView {
             List {
-                Section(header: Text("文件夹")) {
-                    Button(action: { showInputPicker = true }) {
-                        FolderRow(title: "输入文件夹",
-                                  subtitle: model.hasInputFolder ? model.inputFolderName : "点选压缩包所在文件夹",
-                                  systemName: "folder.fill", color: Color.blue)
-                    }
-                    Button(action: { showOutputPicker = true }) {
-                        FolderRow(title: "输出目录",
-                                  subtitle: model.hasOutputFolder ? model.outputFolderName : "点选解压结果放哪里",
-                                  systemName: "folder.badge.plus", color: Color.green)
-                    }
-                    Text("结果放进输出目录下以压缩包命名的子文件夹，不进 app 容器。LiveContainer 里请开启「修复文件导入」。")
-                        .font(.footnote).foregroundColor(.secondary)
-                }
-                Section(header: Text("压缩包（\(model.archives.count)）")) {
-                    if model.archives.isEmpty {
-                        Text(model.hasInputFolder ? "这个文件夹里没有 zip / rar / 7z 文件" : "先选压缩包所在的文件夹，分卷包的所有分卷要放在同一个文件夹里")
-                            .foregroundColor(.secondary)
-                    }
-                    ForEach(model.archives) { item in
-                        Button(action: {
-                            if item.isFirstVolume {
-                                model.selectedID = item.id
-                                model.lastResult = nil
-                                sheetArchive = item
-                            } else {
-                                showVolumeHint = true
-                            }
-                        }) {
-                            ArchiveRow(item: item)
-                        }
-                        .disabled(model.isExtracting)
-                    }
-                }
+                FolderSection(model: model, showInputPicker: $showInputPicker,
+                              showOutputPicker: $showOutputPicker)
+                ArchiveListSection(model: model, sheetArchive: $sheetArchive,
+                                   showVolumeHint: $showVolumeHint)
                 Section(header: Text("本次日志")) {
-                    ForEach(Array(model.log.enumerated()), id: \.offset) { pair in
-                        Text(pair.element).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
-                    }
+                    LogLinesView(lines: model.log)
                 }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("解压")
-            .navigationBarItems(trailing: Button(action: { model.listArchives() }) {
-                Image(systemName: "arrow.clockwise")
-            }.disabled(!model.hasInputFolder || model.isExtracting))
+            .navigationBarItems(trailing: refreshButton)
             .sheet(isPresented: $showInputPicker) {
                 DocumentPicker { model.pickedInputFolder($0) }
             }
@@ -460,6 +486,68 @@ struct ExtractTab: View {
             }
         }
         .navigationViewStyle(.stack)
+    }
+
+    private var refreshButton: some View {
+        Button(action: { model.listArchives() }) {
+            Image(systemName: "arrow.clockwise")
+        }
+        .disabled(!model.hasInputFolder || model.isExtracting)
+    }
+}
+
+struct ExtractOptionsSection: View {
+    @ObservedObject var model: Model
+    let archive: ArchiveEntry
+    var body: some View {
+        Section(header: Text("选项")) {
+            SecureField("密码（没有就留空）", text: $model.password)
+                .disabled(model.isExtracting)
+            if archive.format == .zip {
+                Picker("ZIP 文件名编码", selection: $model.zipEncodingOption) {
+                    ForEach(ZipNameEncodingOption.allCases) { option in
+                        Text(option.label).tag(option)
+                    }
+                }
+                .disabled(model.isExtracting)
+            }
+            if model.password.isEmpty && !model.commonPasswords.isEmpty {
+                Text("密码留空时，会自动尝试设置里的 \(model.commonPasswords.count) 个常用密码。")
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+        }
+    }
+}
+
+struct ExtractProgressSection: View {
+    @ObservedObject var model: Model
+    var body: some View {
+        Section(header: Text("解压中")) {
+            ProgressView(value: model.progress)
+            HStack {
+                Text(model.progressText).font(.footnote).foregroundColor(.secondary).lineLimit(2)
+                Spacer()
+                Text("\(Int(model.progress * 100))%").font(.footnote).foregroundColor(.secondary)
+            }
+            Button(action: { model.cancelExtraction() }) {
+                Text("取消解压").foregroundColor(.red)
+            }
+            Text("解压时请保持 app 在前台，大文件需要一些时间。")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
+}
+
+struct ExtractResultSection: View {
+    let result: ExtractionResult
+    var body: some View {
+        Section {
+            HStack(spacing: 10) {
+                Image(systemName: result.success ? "checkmark.circle.fill" : "xmark.circle.fill")
+                    .foregroundColor(result.success ? Color.green : Color.red)
+                Text(result.message)
+            }
+        }
     }
 }
 
@@ -482,45 +570,12 @@ struct ExtractSheet: View {
                         }
                     }
                 }
-                Section(header: Text("选项")) {
-                    SecureField("密码（没有就留空）", text: $model.password)
-                        .disabled(model.isExtracting)
-                    if archive.format == .zip {
-                        Picker("ZIP 文件名编码", selection: $model.zipEncodingOption) {
-                            ForEach(ZipNameEncodingOption.allCases) { option in
-                                Text(option.label).tag(option)
-                            }
-                        }
-                        .disabled(model.isExtracting)
-                    }
-                    if model.password.isEmpty && !model.commonPasswords.isEmpty {
-                        Text("密码留空时，会自动尝试设置里的 \(model.commonPasswords.count) 个常用密码。")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
-                }
+                ExtractOptionsSection(model: model, archive: archive)
                 if model.isExtracting {
-                    Section(header: Text("解压中")) {
-                        ProgressView(value: model.progress)
-                        HStack {
-                            Text(model.progressText).font(.footnote).foregroundColor(.secondary).lineLimit(2)
-                            Spacer()
-                            Text("\(Int(model.progress * 100))%").font(.footnote).foregroundColor(.secondary)
-                        }
-                        Button(action: { model.cancelExtraction() }) {
-                            Text("取消解压").foregroundColor(.red)
-                        }
-                        Text("解压时请保持 app 在前台，大文件需要一些时间。")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
+                    ExtractProgressSection(model: model)
                 } else {
                     if let result = model.lastResult {
-                        Section {
-                            HStack(spacing: 10) {
-                                Image(systemName: result.success ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                    .foregroundColor(result.success ? Color.green : Color.red)
-                                Text(result.message)
-                            }
-                        }
+                        ExtractResultSection(result: result)
                     }
                     Section {
                         Button(action: { model.startExtraction() }) {
@@ -533,11 +588,29 @@ struct ExtractSheet: View {
             .listStyle(.insetGrouped)
             .navigationTitle("解压")
             .navigationBarTitleDisplayMode(.inline)
-            .navigationBarItems(leading: Button("关闭") {
-                presentationMode.wrappedValue.dismiss()
-            }.disabled(model.isExtracting))
+            .navigationBarItems(leading: closeButton)
         }
         .navigationViewStyle(.stack)
+    }
+
+    private var closeButton: some View {
+        Button("关闭") { presentationMode.wrappedValue.dismiss() }
+            .disabled(model.isExtracting)
+    }
+}
+
+struct HistoryRow: View {
+    let record: HistoryRecord
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: record.success ? "checkmark.circle.fill" : "xmark.circle.fill")
+                .foregroundColor(record.success ? Color.green : Color.red)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(record.archiveName).lineLimit(1)
+                Text(record.formatLabel + " · " + dateText(record.date))
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+        }
     }
 }
 
@@ -553,25 +626,21 @@ struct HistoryTab: View {
                 }
                 ForEach(model.history) { record in
                     NavigationLink(destination: HistoryDetail(record: record)) {
-                        HStack(spacing: 12) {
-                            Image(systemName: record.success ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                .foregroundColor(record.success ? Color.green : Color.red)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(record.archiveName).lineLimit(1)
-                                Text(record.formatLabel + " · " + dateText(record.date))
-                                    .font(.footnote).foregroundColor(.secondary)
-                            }
-                        }
+                        HistoryRow(record: record)
                     }
                 }
                 .onDelete { offsets in model.deleteHistory(at: offsets) }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("历史")
-            .navigationBarItems(trailing: Button("清空") { model.clearHistory() }
-                .disabled(model.history.isEmpty))
+            .navigationBarItems(trailing: clearButton)
         }
         .navigationViewStyle(.stack)
+    }
+
+    private var clearButton: some View {
+        Button("清空") { model.clearHistory() }
+            .disabled(model.history.isEmpty)
     }
 }
 
@@ -613,14 +682,41 @@ struct HistoryDetail: View {
                 if record.logLines.isEmpty {
                     Text("无日志").foregroundColor(.secondary)
                 }
-                ForEach(Array(record.logLines.enumerated()), id: \.offset) { pair in
-                    Text(pair.element).font(.system(.footnote, design: .monospaced)).textSelection(.enabled)
-                }
+                LogLinesView(lines: record.logLines)
             }
         }
         .listStyle(.insetGrouped)
         .navigationTitle("解压记录")
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct CommonPasswordsSection: View {
+    @ObservedObject var model: Model
+    @Binding var newPassword: String
+    var body: some View {
+        Section(header: Text("常用密码（\(model.commonPasswords.count)/5）")) {
+            ForEach(Array(model.commonPasswords.enumerated()), id: \.offset) { pair in
+                HStack(spacing: 12) {
+                    IconBadge(systemName: "key.fill", color: Color.orange)
+                    Text(String(repeating: "•", count: min(max(pair.element.count, 4), 16)))
+                        .foregroundColor(.secondary)
+                }
+            }
+            .onDelete { offsets in model.removeCommonPasswords(at: offsets) }
+            if model.commonPasswords.count < 5 {
+                HStack {
+                    SecureField("添加常用密码", text: $newPassword)
+                    Button("添加") {
+                        model.addCommonPassword(newPassword)
+                        newPassword = ""
+                    }
+                    .disabled(newPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            Text("只保存在本机 app 内，不上传不同步。解压时密码留空会自动尝试（最多 5 个），左滑可删除。")
+                .font(.footnote).foregroundColor(.secondary)
+        }
     }
 }
 
@@ -646,28 +742,7 @@ struct SettingsTab: View {
                     Text("默认「自动」会判断 UTF-8 / GBK / Shift-JIS / Big5。中文名乱码时可手动指定。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
-                Section(header: Text("常用密码（\(model.commonPasswords.count)/5）")) {
-                    ForEach(Array(model.commonPasswords.enumerated()), id: \.offset) { pair in
-                        HStack(spacing: 12) {
-                            IconBadge(systemName: "key.fill", color: Color.orange)
-                            Text(String(repeating: "•", count: min(max(pair.element.count, 4), 16)))
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .onDelete { offsets in model.removeCommonPasswords(at: offsets) }
-                    if model.commonPasswords.count < 5 {
-                        HStack {
-                            SecureField("添加常用密码", text: $newPassword)
-                            Button("添加") {
-                                model.addCommonPassword(newPassword)
-                                newPassword = ""
-                            }
-                            .disabled(newPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        }
-                    }
-                    Text("只保存在本机 app 内，不上传不同步。解压时密码留空会自动尝试（最多 5 个），左滑可删除。")
-                        .font(.footnote).foregroundColor(.secondary)
-                }
+                CommonPasswordsSection(model: model, newPassword: $newPassword)
                 Section(header: Text("关于")) {
                     InfoRow(title: "版本", value: versionText)
                     InfoRow(title: "支持格式", value: "zip / rar / 7z")
@@ -696,6 +771,3 @@ struct ContentView: View {
         }
     }
 }
-
-// build
-// retry
