@@ -7,6 +7,9 @@ packages:
   ZipArchive:
     url: https://github.com/ZipArchive/ZipArchive
     exactVersion: 2.6.0
+  PLzmaSDK:
+    url: https://github.com/OlehKulykov/PLzmaSDK
+    revision: f5734f5c1ca53e8191123f535d5888722e1093e0
 targets:
   LiveUnarchiver:
     type: application
@@ -16,6 +19,8 @@ targets:
     dependencies:
       - package: ZipArchive
         product: ZipArchive
+      - package: PLzmaSDK
+        product: PLzmaSDK-Static
     info:
       path: LiveUnarchiver/Info.plist
       properties:
