@@ -501,7 +501,7 @@ final class ZipFallbackExtractor {
             if session.cancelled { throw ExtractError.message("已取消") }
             let input = nextChunk()
             if input.isEmpty { break }
-            var inBuf = ZSTD_inBuffer()
+            var inBuf = ZSTD_inBuffer(src: nil, size: 0, pos: 0)
             input.withUnsafeBytes { raw in
                 inBuf.src = raw.baseAddress
                 inBuf.size = input.count
@@ -535,7 +535,9 @@ final class ZipFallbackExtractor {
                 let input = nextChunk()
                 if input.isEmpty { break }
                 var bytes = [CChar](repeating: 0, count: input.count)
-                input.copyBytes(to: &bytes, count: input.count)
+                bytes.withUnsafeMutableBytes { dst in
+                    input.copyBytes(to: dst)
+                }
                 stream.next_in = &bytes
                 stream.avail_in = UInt32(input.count)
                 while stream.avail_in > 0 {
@@ -544,7 +546,7 @@ final class ZipFallbackExtractor {
                     ret = BZ2_bzDecompress(&stream)
                     let produced = outSize - Int(stream.avail_out)
                     if produced > 0 {
-                        write(Data(bytes: outBuf, count: produced))
+                        write(Data(outBuf[0..<produced].map { UInt8(bitPattern: $0) }))
                     }
                     if ret == 4 { return } // BZ_STREAM_END
                     guard ret == 0 else {
@@ -586,7 +588,7 @@ final class ZipFallbackExtractor {
                     stream.dst_ptr = &outBuf
                     stream.dst_size = outSize
                     result = compression_stream_process(
-                        &stream, isLast ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0)
+                        &stream, isLast ? compression_stream_flags(COMPRESSION_STREAM_FINALIZE) : 0)
                     let produced = outSize - stream.dst_size
                     if produced > 0 { write(Data(outBuf[0..<produced])) }
                 } while stream.dst_size == 0 && result == COMPRESSION_STATUS_OK
