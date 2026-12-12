@@ -236,7 +236,7 @@ final class Extractor {
         if archive.name.lowercased().hasSuffix(".zip.001") {
             session.log("分卷 ZIP：尝试打开第一卷（SSZipArchive 对分卷支持有限，失败请反馈）")
         }
-        if let payload = SSZipArchive.payloadSizeForArchive(atPath: archive.url.path, error: nil) {
+        if let payload = try? SSZipArchive.payloadSizeForArchive(atPath: archive.url.path) {
             session.log("ZIP 解压后约 \(ByteCountFormatter.string(fromByteCount: payload.int64Value, countStyle: .file))")
             warnIfNotEnough(payload: payload.int64Value, outputFolder: dest.deletingLastPathComponent())
         }
