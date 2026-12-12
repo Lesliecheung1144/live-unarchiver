@@ -349,6 +349,77 @@ enum ZipCentralDirectory {
 }
 
 enum ZipRenameFix {
+    /// Move `from` to `to`, merging directories instead of giving up when
+    /// the target already exists. Renaming a file first auto-creates the
+    /// correctly named parent folder, so the mojibake folder itself then
+    /// collides with it; without merging, ASCII-named children that were
+    /// never in the rename list stay behind in a duplicate mojibake
+    /// folder. Conflicting files are kept under a `-2`/`-3` suffix,
+    /// never overwritten. Returns how many items were moved/merged.
+    @discardableResult
+    static func mergeMove(from fromURL: URL, to toURL: URL,
+                          log: (String) -> Void) -> Int {
+        let fm = FileManager.default
+        var fromIsDir: ObjCBool = false
+        guard fm.fileExists(atPath: fromURL.path, isDirectory: &fromIsDir) else { return 0 }
+        if fromURL.standardizedFileURL.path == toURL.standardizedFileURL.path { return 0 }
+        var toIsDir: ObjCBool = false
+        let toExists = fm.fileExists(atPath: toURL.path, isDirectory: &toIsDir)
+        if !toExists {
+            do {
+                try fm.createDirectory(at: toURL.deletingLastPathComponent(),
+                                       withIntermediateDirectories: true)
+                try fm.moveItem(at: fromURL, to: toURL)
+                return 1
+            } catch {
+                log("改名失败 \(fromURL.lastPathComponent) -> \(toURL.lastPathComponent): \(error.localizedDescription)")
+                return 0
+            }
+        }
+        if fromIsDir.boolValue && toIsDir.boolValue {
+            var moved = 0
+            let children = (try? fm.contentsOfDirectory(
+                at: fromURL, includingPropertiesForKeys: nil)) ?? []
+            for child in children {
+                moved += mergeMove(from: child,
+                                   to: toURL.appendingPathComponent(child.lastPathComponent),
+                                   log: log)
+            }
+            // Remove the mojibake folder once emptied; if something could
+            // not be moved, keep it and say so rather than deleting data.
+            let remaining = (try? fm.contentsOfDirectory(atPath: fromURL.path)) ?? []
+            if remaining.isEmpty {
+                do {
+                    try fm.removeItem(at: fromURL)
+                    moved += 1
+                } catch {
+                    log("删除空的乱码文件夹失败 \(fromURL.lastPathComponent): \(error.localizedDescription)")
+                }
+            } else {
+                log("乱码文件夹 \(fromURL.lastPathComponent) 仍有 \(remaining.count) 项未能合并，已保留")
+            }
+            return moved
+        }
+        // File (or file-vs-folder) conflict: keep both, suffix the mover.
+        var candidate = toURL
+        var n = 2
+        while fm.fileExists(atPath: candidate.path) {
+            let ext = toURL.pathExtension
+            let base = toURL.deletingPathExtension().lastPathComponent
+            let name = ext.isEmpty ? "\(base)-\(n)" : "\(base)-\(n).\(ext)"
+            candidate = toURL.deletingLastPathComponent().appendingPathComponent(name)
+            n += 1
+        }
+        do {
+            try fm.moveItem(at: fromURL, to: candidate)
+            log("目标已存在，\(fromURL.lastPathComponent) 改存为 \(candidate.lastPathComponent)（未覆盖）")
+            return 1
+        } catch {
+            log("改名失败 \(fromURL.lastPathComponent) -> \(candidate.lastPathComponent): \(error.localizedDescription)")
+            return 0
+        }
+    }
+
     /// SSZipArchive decodes DOS-made, non-UTF8 names as CP437. Predict that
     /// mojibake path from the raw bytes and rename it to the correctly
     /// decoded name after extraction. Deepest paths first.
@@ -365,8 +436,24 @@ enum ZipRenameFix {
                   let safeCorrect = PathSafety.safeRelativePath(correct),
                   let safeMoji = PathSafety.safeRelativePath(mojibake) else { continue }
             pairs.append((safeMoji, safeCorrect))
+            // Also pair every ancestor folder: archives often have no
+            // explicit directory entry, and ASCII-named files inside a
+            // mojibake folder are not rename pairs themselves, so the
+            // folder must be merged explicitly or it is left behind.
+            let mojiParts = safeMoji.split(separator: "/").map(String.init)
+            let correctParts = safeCorrect.split(separator: "/").map(String.init)
+            if mojiParts.count == correctParts.count, mojiParts.count > 1 {
+                for depth in 1..<mojiParts.count {
+                    let mojiAncestor = mojiParts[0..<depth].joined(separator: "/")
+                    let correctAncestor = correctParts[0..<depth].joined(separator: "/")
+                    if mojiAncestor != correctAncestor {
+                        pairs.append((mojiAncestor, correctAncestor))
+                    }
+                }
+            }
         }
-        // Deepest first so parent folders are renamed after their children.
+        // Deepest first so parent folders are renamed after their children;
+        // mergeMove handles the target folder already existing by then.
         pairs.sort { $0.from.filter { $0 == "/" }.count > $1.from.filter { $0 == "/" }.count }
         var renamed = 0
         var seen = Set<String>()
@@ -375,16 +462,8 @@ enum ZipRenameFix {
             seen.insert(pair.from)
             let fromURL = dest.appendingPathComponent(pair.from)
             let toURL = dest.appendingPathComponent(pair.to)
-            guard fm.fileExists(atPath: fromURL.path),
-                  !fm.fileExists(atPath: toURL.path) else { continue }
-            do {
-                try fm.createDirectory(at: toURL.deletingLastPathComponent(),
-                                       withIntermediateDirectories: true)
-                try fm.moveItem(at: fromURL, to: toURL)
-                renamed += 1
-            } catch {
-                log("改名失败 \(pair.from) -> \(pair.to): \(error.localizedDescription)")
-            }
+            guard fm.fileExists(atPath: fromURL.path) else { continue }
+            renamed += mergeMove(from: fromURL, to: toURL, log: log)
         }
         if renamed > 0 {
             log("已按 \(ZipEncoding.label(for: encoding)) 修正 \(renamed) 个乱码文件名")
@@ -420,14 +499,8 @@ enum ZipRenameFix {
                       (0x4E00...0x9FFF).contains($0.value) || (0x3040...0x30FF).contains($0.value)
                   }) else { continue }
             let toURL = url.deletingLastPathComponent().appendingPathComponent(correct)
-            guard fm.fileExists(atPath: url.path),
-                  !fm.fileExists(atPath: toURL.path) else { continue }
-            do {
-                try fm.moveItem(at: url, to: toURL)
-                renamed += 1
-            } catch {
-                log("改名失败 \(name) -> \(correct): \(error.localizedDescription)")
-            }
+            guard fm.fileExists(atPath: url.path) else { continue }
+            renamed += mergeMove(from: url, to: toURL, log: log)
         }
         if renamed > 0 {
             log("已按 \(ZipEncoding.label(for: encoding)) 扫描修正 \(renamed) 个乱码文件名")
