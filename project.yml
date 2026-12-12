@@ -12,7 +12,7 @@ packages:
     branch: v2.11
   PLzmaSDK:
     url: https://github.com/OlehKulykov/PLzmaSDK
-    exactVersion: 1.4.9
+    revision: 0f040bcdcc8f7221e3974aa68126320cd4570087
 targets:
   LiveUnarchiver:
     type: application
