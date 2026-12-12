@@ -2,28 +2,30 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-// Minimal prototype: verify document-picker behaviour inside LiveContainer.
-// It does NOT extract archives yet. It only checks:
-//  1. Can we pick a folder (input folder containing archives / volumes)?
-//  2. Can we pick an output folder and write a test file into it?
-//  3. Can we pick a single file in place (asCopy = false), or is it copied to Inbox?
-//  4. Do security-scoped bookmarks survive relaunch?
-
-struct PickedItem: Identifiable {
-    let id = UUID()
-    let name: String
-    let sizeText: String
-    let path: String
-}
+// LiveUnarchiver v0.2
+// Pick an input folder (archives + volumes live there), pick an output folder,
+// extract zip / rar / 7z into a fresh subfolder of the output folder.
+// Nothing is copied into the app container. In LiveContainer this requires
+// the per-app "Fix File Picker" (修复文件导入) setting to be enabled.
 
 final class Model: ObservableObject {
     @Published var log: [String] = []
     @Published var inputFolderPath: String = "未选择"
     @Published var outputFolderPath: String = "未选择"
-    @Published var archives: [PickedItem] = []
+    @Published var archives: [ArchiveEntry] = []
+    @Published var selectedID: String?
+    @Published var password: String = ""
+    @Published var isExtracting = false
+    @Published var progress: Double = 0
+    @Published var progressText: String = ""
 
     private var inputFolderURL: URL?
     private var outputFolderURL: URL?
+    private var session: ExtractSession?
+
+    var selectedArchive: ArchiveEntry? {
+        archives.first { $0.id == selectedID }
+    }
 
     init() {
         restoreBookmark(key: "inputFolderBookmark", label: "输入文件夹") { [weak self] url in
@@ -35,21 +37,22 @@ final class Model: ObservableObject {
             self?.outputFolderURL = url
             self?.outputFolderPath = url.path
         }
-        addLog("App 容器 Documents: \(documentsPath())")
-        addLog("App 容器 Inbox 参考路径: \(documentsPath())/../Inbox")
+        addLog("LiveUnarchiver v0.2（zip / rar / 7z）")
+        addLog("LiveContainer 里请确认已开启「修复文件导入」")
     }
 
     func addLog(_ s: String) {
         let df = DateFormatter()
         df.dateFormat = "HH:mm:ss"
-        log.insert("[\(df.string(from: Date()))] \(s)", at: 0)
+        let line = "[\(df.string(from: Date()))] \(s)"
+        if Thread.isMainThread {
+            log.insert(line, at: 0)
+        } else {
+            DispatchQueue.main.async { [weak self] in self?.log.insert(line, at: 0) }
+        }
     }
 
-    private func documentsPath() -> String {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.path ?? "?"
-    }
-
-    // MARK: - Folder picking results
+    // MARK: - Folder picking
 
     func pickedInputFolder(_ url: URL) {
         handlePickedFolder(url, label: "输入文件夹", key: "inputFolderBookmark") { [weak self] u in
@@ -67,16 +70,14 @@ final class Model: ObservableObject {
     }
 
     private func handlePickedFolder(_ url: URL, label: String, key: String, assign: (URL) -> Void) {
-        addLog("\(label) 选择返回: \(url.path)")
+        addLog("\(label): \(url.lastPathComponent)")
         let ok = url.startAccessingSecurityScopedResource()
-        addLog("\(label) startAccessingSecurityScopedResource = \(ok)")
         defer { if ok { url.stopAccessingSecurityScopedResource() } }
         do {
             let data = try url.bookmarkData(options: .minimalBookmark,
                                             includingResourceValuesForKeys: nil,
                                             relativeTo: nil)
             UserDefaults.standard.set(data, forKey: key)
-            addLog("\(label) bookmark 已保存 (\(data.count) bytes)")
         } catch {
             addLog("\(label) bookmark 保存失败: \(error.localizedDescription)")
         }
@@ -88,30 +89,12 @@ final class Model: ObservableObject {
         var stale = false
         do {
             let url = try URL(resolvingBookmarkData: data, bookmarkDataIsStale: &stale)
-            addLog("\(label) bookmark 恢复: \(url.path) stale=\(stale)")
+            addLog("\(label) 已恢复: \(url.lastPathComponent)\(stale ? "（bookmark 已过期，建议重新选择）" : "")")
             assign(url)
         } catch {
-            addLog("\(label) bookmark 恢复失败: \(error.localizedDescription)")
+            addLog("\(label) bookmark 恢复失败，请重新选择")
         }
     }
-
-    func pickedSingleFile(_ url: URL) {
-        addLog("单文件选择返回: \(url.path)")
-        if url.path.contains("/Inbox/") {
-            addLog("⚠️ 文件被复制到了 Inbox（copy mode），不是原地打开")
-        } else {
-            addLog("✅ 文件路径不在 Inbox，看起来是原地打开")
-        }
-        let ok = url.startAccessingSecurityScopedResource()
-        addLog("单文件 startAccessingSecurityScopedResource = \(ok)")
-        defer { if ok { url.stopAccessingSecurityScopedResource() } }
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-           let size = attrs[.size] as? NSNumber {
-            addLog("单文件大小: \(ByteCountFormatter.string(fromByteCount: size.int64Value, countStyle: .file))")
-        }
-    }
-
-    // MARK: - Listing + write test
 
     func listArchives() {
         guard let folder = inputFolderURL else {
@@ -125,65 +108,86 @@ final class Model: ObservableObject {
                 at: folder,
                 includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey],
                 options: [.skipsHiddenFiles])
-            let exts = ["zip", "rar", "7z"]
-            let matched = urls.filter { u in
-                let name = u.lastPathComponent.lowercased()
-                return exts.contains(u.pathExtension.lowercased())
-                    || name.contains(".zip.") || name.contains(".rar.") || name.contains(".7z.")
-                    || name.hasSuffix(".part1.rar") || name.range(of: #"\.r\d\d$"#, options: .regularExpression) != nil
-                    || name.range(of: #"\.z\d\d$"#, options: .regularExpression) != nil
-            }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-            archives = matched.map { u in
+            var entries: [ArchiveEntry] = []
+            for u in urls {
+                let isDir = (try? u.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+                if isDir { continue }
+                guard let (format, isFirst) = ArchiveClassifier.classify(name: u.lastPathComponent) else { continue }
                 let size = (try? u.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
-                return PickedItem(name: u.lastPathComponent,
-                                  sizeText: ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file),
-                                  path: u.path)
+                entries.append(ArchiveEntry(id: u.path, url: u, name: u.lastPathComponent,
+                                            size: Int64(size), format: format, isFirstVolume: isFirst))
             }
-            addLog("输入文件夹共 \(urls.count) 项，其中压缩包/分卷 \(archives.count) 个")
+            archives = entries.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            if selectedArchive == nil { selectedID = archives.first(where: { $0.isFirstVolume })?.id }
+            addLog("输入文件夹共 \(urls.count) 项，压缩包/分卷 \(archives.count) 个")
         } catch {
             addLog("列目录失败: \(error.localizedDescription)")
         }
     }
 
-    func writeTestFile() {
-        guard let folder = outputFolderURL else {
-            addLog("还没选输出目录")
+    // MARK: - Extraction
+
+    func startExtraction() {
+        guard !isExtracting else { return }
+        guard let archive = selectedArchive else {
+            addLog("先点选一个压缩包")
             return
         }
-        let ok = folder.startAccessingSecurityScopedResource()
-        addLog("写测试 startAccessingSecurityScopedResource = \(ok)")
-        defer { if ok { folder.stopAccessingSecurityScopedResource() } }
-        let target = folder.appendingPathComponent("LiveUnarchiver-test.txt")
-        let text = "LiveUnarchiver write test\n\(Date())\noutput: \(folder.path)\n"
-        var coordError: NSError?
-        var writeError: Error?
-        NSFileCoordinator().coordinate(writingItemAt: target, options: .forReplacing, error: &coordError) { u in
-            do { try text.write(to: u, atomically: true, encoding: .utf8) }
-            catch { writeError = error }
+        guard archive.isFirstVolume else {
+            addLog("这是分卷的后续卷，请选第一卷（.001 / .part1.rar / .rar）")
+            return
         }
-        if let e = coordError {
-            addLog("❌ 写测试文件协调失败: \(e.localizedDescription)")
-        } else if let e = writeError {
-            addLog("❌ 写测试文件失败: \(e.localizedDescription)")
-        } else {
-            addLog("✅ 测试文件已写入: \(target.path)")
-            if target.path.hasPrefix(documentsPath()) {
-                addLog("⚠️ 注意：这个路径在 App 容器 Documents 里面")
-            } else {
-                addLog("✅ 这个路径不在 App 容器里，是你指定的目录")
+        guard let input = inputFolderURL, let output = outputFolderURL else {
+            addLog("先选输入文件夹和输出目录")
+            return
+        }
+        isExtracting = true
+        progress = 0
+        progressText = "准备中…"
+        UIApplication.shared.isIdleTimerDisabled = true
+        let password = self.password
+        let session = ExtractSession(
+            onLog: { [weak self] s in self?.addLog(s) },
+            onProgress: { [weak self] fraction, text in
+                DispatchQueue.main.async {
+                    self?.progress = fraction
+                    self?.progressText = text
+                }
+            })
+        self.session = session
+        addLog("开始解压 \(archive.name)（\(archive.format.label)，\(archive.sizeText)）")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let inOK = input.startAccessingSecurityScopedResource()
+            let outOK = output.startAccessingSecurityScopedResource()
+            defer {
+                if inOK { input.stopAccessingSecurityScopedResource() }
+                if outOK { output.stopAccessingSecurityScopedResource() }
+            }
+            do {
+                let dest = try Extractor(session: session).extract(
+                    archive: archive, inputFolder: input, outputFolder: output, password: password)
+                self?.addLog("✅ 解压完成: \(dest.lastPathComponent)（在输出目录里）")
+            } catch {
+                self?.addLog("❌ \(error.localizedDescription)")
+            }
+            DispatchQueue.main.async {
+                self?.isExtracting = false
+                self?.session = nil
+                UIApplication.shared.isIdleTimerDisabled = false
             }
         }
+    }
+
+    func cancelExtraction() {
+        session?.cancel()
     }
 }
 
 struct DocumentPicker: UIViewControllerRepresentable {
-    enum Kind { case folder, file }
-    let kind: Kind
     let onPick: (URL) -> Void
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
-        let types: [UTType] = kind == .folder ? [.folder] : [.item]
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: false)
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
         picker.delegate = context.coordinator
         picker.allowsMultipleSelection = false
         return picker
@@ -206,35 +210,58 @@ struct ContentView: View {
     @StateObject private var model = Model()
     @State private var showInputPicker = false
     @State private var showOutputPicker = false
-    @State private var showFilePicker = false
 
     var body: some View {
         NavigationView {
             List {
-                Section("1. 选压缩包所在文件夹") {
+                Section("1. 压缩包所在文件夹") {
                     Text(model.inputFolderPath).font(.footnote).textSelection(.enabled)
                     Button("选择输入文件夹") { showInputPicker = true }
+                        .disabled(model.isExtracting)
                     Button("重新列出压缩包") { model.listArchives() }
+                        .disabled(model.isExtracting)
                 }
-                Section("压缩包 / 分卷 (\(model.archives.count))") {
+                Section("2. 点选要解压的压缩包 (\(model.archives.count))") {
                     if model.archives.isEmpty {
                         Text("暂无，先选输入文件夹").foregroundColor(.secondary)
                     }
                     ForEach(model.archives) { item in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.name)
-                            Text(item.sizeText).font(.footnote).foregroundColor(.secondary)
+                        Button {
+                            model.selectedID = item.id
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.name).foregroundColor(.primary)
+                                    Text("\(item.format.label) · \(item.sizeText)\(item.isFirstVolume ? "" : " · 后续分卷")")
+                                        .font(.footnote).foregroundColor(.secondary)
+                                }
+                                Spacer()
+                                if model.selectedID == item.id {
+                                    Image(systemName: "checkmark.circle.fill").foregroundColor(.accentColor)
+                                }
+                            }
                         }
+                        .disabled(model.isExtracting)
                     }
                 }
-                Section("2. 选输出目录并写测试文件") {
+                Section("3. 输出目录（结果放进同名子文件夹）") {
                     Text(model.outputFolderPath).font(.footnote).textSelection(.enabled)
                     Button("选择输出目录") { showOutputPicker = true }
-                    Button("往输出目录写测试文件") { model.writeTestFile() }
+                        .disabled(model.isExtracting)
                 }
-                Section("3. 单文件选择测试") {
-                    Button("选择单个文件（原地打开）") { showFilePicker = true }
-                    Text("看日志里路径是否被复制到 Inbox").font(.footnote).foregroundColor(.secondary)
+                Section("4. 解压") {
+                    SecureField("密码（没有就留空）", text: $model.password)
+                        .disabled(model.isExtracting)
+                    if model.isExtracting {
+                        ProgressView(value: model.progress)
+                        Text(model.progressText).font(.footnote).foregroundColor(.secondary)
+                        Button("取消解压", role: .destructive) { model.cancelExtraction() }
+                    } else {
+                        Button("开始解压") { model.startExtraction() }
+                            .disabled(model.selectedArchive == nil)
+                    }
+                    Text("解压时请保持 app 在前台，大文件需要一些时间")
+                        .font(.footnote).foregroundColor(.secondary)
                 }
                 Section("日志") {
                     ForEach(Array(model.log.enumerated()), id: \.offset) { _, line in
@@ -242,15 +269,12 @@ struct ContentView: View {
                     }
                 }
             }
-            .navigationTitle("LiveUnarchiver 原型")
+            .navigationTitle("LiveUnarchiver")
             .sheet(isPresented: $showInputPicker) {
-                DocumentPicker(kind: .folder) { model.pickedInputFolder($0) }
+                DocumentPicker { model.pickedInputFolder($0) }
             }
             .sheet(isPresented: $showOutputPicker) {
-                DocumentPicker(kind: .folder) { model.pickedOutputFolder($0) }
-            }
-            .sheet(isPresented: $showFilePicker) {
-                DocumentPicker(kind: .file) { model.pickedSingleFile($0) }
+                DocumentPicker { model.pickedOutputFolder($0) }
             }
         }
     }
