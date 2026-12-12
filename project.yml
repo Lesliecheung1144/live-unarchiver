@@ -8,8 +8,8 @@ packages:
     url: https://github.com/ZipArchive/ZipArchive
     exactVersion: 2.6.0
   UnrarKit:
-    url: https://github.com/abbeycode/UnrarKit
-    branch: master
+    url: https://github.com/xiaotianhu/UnrarKit
+    branch: v2.11
   PLzmaSDK:
     url: https://github.com/OlehKulykov/PLzmaSDK
     exactVersion: 1.4.9
