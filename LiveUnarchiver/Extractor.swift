@@ -224,15 +224,14 @@ final class Extractor {
         }
         // Diagnostic pass over the central directory (does not load the archive).
         var diagnostic: ZipDiagnostic? = nil
-        var encoding = ZipEncoding.nsEncoding(for: encodingOption)
-            ?? String.Encoding.utf8.rawValue
+        var detectedEncoding: UInt? = ZipEncoding.nsEncoding(for: encodingOption)
         do {
             let diag = try ZipCentralDirectory.parse(url: archive.url)
             diagnostic = diag
             if encodingOption == .auto {
-                encoding = ZipEncoding.detect(entries: diag.entries)
+                detectedEncoding = ZipEncoding.detect(entries: diag.entries)
             }
-            for line in diag.logLines(encoding: encoding) { session.log(line) }
+            for line in diag.logLines(encoding: detectedEncoding) { session.log(line) }
             if encodingOption != .auto {
                 session.log("ZIP 文件名编码手动指定: \(encodingOption.label)")
             }
@@ -258,14 +257,29 @@ final class Extractor {
             throw ExtractError.message("已取消（ZIP 无法中途中断，已解出的文件保留）")
         }
         if ok {
-            if let diag = diagnostic {
-                _ = ZipRenameFix.renameMojibake(dest: dest, diagnostic: diag,
-                                                encoding: encoding) { [session] in session.log($0) }
+            var renamed = 0
+            if let diag = diagnostic, let enc = detectedEncoding {
+                renamed = ZipRenameFix.renameMojibake(dest: dest, diagnostic: diag,
+                                                      encoding: enc) { [session] in session.log($0) }
+            }
+            if renamed == 0 {
+                if encodingOption != .auto, let enc = detectedEncoding {
+                    // Manual encoding must work even if the central
+                    // directory was unreadable.
+                    renamed = ZipRenameFix.renameByScanningDest(dest: dest, encoding: enc) { [session] in session.log($0) }
+                } else if encodingOption == .auto,
+                          diagnostic == nil || diagnostic!.entries.isEmpty {
+                    renamed = ZipRenameFix.detectAndRenameFromDest(dest: dest) { [session] in session.log($0) }
+                }
+            }
+            if renamed == 0, encodingOption == .auto,
+               let diag = diagnostic, diag.entries.isEmpty {
+                session.log("文件名仍可能乱码：请把编码手动选为 GBK/GB18030 后重新解压")
             }
             return
         }
         let detail = completionError?.localizedDescription ?? "未知错误"
-        session.log("主解压器失败: \(detail)，尝试备用解压器（Store/Deflate/BZip2/LZMA/Zstandard/XZ）")
+        session.log("主解压器失败: \(detail)，尝试备用解压器（Store/Deflate/Zstandard）")
         guard let diag = diagnostic else {
             throw ExtractError.message("ZIP 解压失败: \(detail)（且中央目录诊断失败，无法用备用解压器）")
         }
@@ -280,7 +294,8 @@ final class Extractor {
         }
         do {
             try ZipFallbackExtractor(session: session).extract(
-                archiveURL: archive.url, dest: dest, diagnostic: diag, encoding: encoding)
+                archiveURL: archive.url, dest: dest, diagnostic: diag,
+                encoding: detectedEncoding ?? String.Encoding.utf8.rawValue)
             session.log("备用解压器解压成功")
         } catch {
             throw ExtractError.message("ZIP 解压失败: 主解压器「\(detail)」；备用解压器「\(error.localizedDescription)」")
