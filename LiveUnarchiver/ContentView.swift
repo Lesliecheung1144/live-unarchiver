@@ -827,15 +827,16 @@ struct CompressPasswordSection: View {
                 SecureField("密码（没有就留空）", text: $model.compressPassword)
                     .disabled(model.isCompressing)
                 if !model.commonPasswords.isEmpty {
-                    Menu("从常用密码选取") {
-                        ForEach(Array(model.commonPasswords.enumerated()), id: \.offset) { pair in
-                            Button("常用密码 \(pair.offset + 1)（\(pair.element.count) 位）") {
-                                model.compressPassword = pair.element
-                            }
+                    ForEach(Array(model.commonPasswords.enumerated()), id: \.offset) { pair in
+                        Button("使用常用密码 \(pair.offset + 1)（\(pair.element.count) 位）") {
+                            model.compressPassword = pair.element
                         }
-                        Button("清除密码") { model.compressPassword = "" }
+                        .disabled(model.isCompressing)
                     }
-                    .disabled(model.isCompressing)
+                    if !model.compressPassword.isEmpty {
+                        Button("清除密码") { model.compressPassword = "" }
+                            .disabled(model.isCompressing)
+                    }
                 }
             }
             Text(model.compressFormat.passwordNote)
@@ -863,6 +864,43 @@ struct CompressProgressSection: View {
     }
 }
 
+
+struct CompressOutputSection: View {
+    @ObservedObject var model: Model
+    @Binding var showOutputPicker: Bool
+    var body: some View {
+        Section(header: Text("输出")) {
+            Button(action: { showOutputPicker = true }) {
+                FolderRow(title: "输出目录",
+                          subtitle: model.hasOutputFolder ? model.outputFolderName : "点选压缩包放哪里",
+                          systemName: "folder.badge.plus", color: Color.green)
+            }
+            .disabled(model.isCompressing)
+            Text("压缩包直接写进输出目录，不进 app 容器。重名会自动加 -2、-3，不覆盖已有文件。")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
+}
+
+struct CompressActionSection: View {
+    @ObservedObject var model: Model
+    var body: some View {
+        if model.isCompressing {
+            CompressProgressSection(model: model)
+        } else {
+            if let result = model.compressResult {
+                ExtractResultSection(result: result)
+            }
+            Section {
+                Button(action: { model.startCompression() }) {
+                    Text("开始压缩").font(.headline).frame(maxWidth: .infinity)
+                }
+                .disabled(model.compressSources.isEmpty || !model.hasOutputFolder)
+            }
+        }
+    }
+}
+
 struct CompressTab: View {
     @ObservedObject var model: Model
     @State private var showSourcePicker = false
@@ -872,31 +910,10 @@ struct CompressTab: View {
         NavigationView {
             List {
                 CompressSourceSection(model: model, showSourcePicker: $showSourcePicker)
-                Section(header: Text("输出")) {
-                    Button(action: { showOutputPicker = true }) {
-                        FolderRow(title: "输出目录",
-                                  subtitle: model.hasOutputFolder ? model.outputFolderName : "点选压缩包放哪里",
-                                  systemName: "folder.badge.plus", color: Color.green)
-                    }
-                    .disabled(model.isCompressing)
-                    Text("压缩包直接写进输出目录，不进 app 容器。重名会自动加 -2、-3，不覆盖已有文件。")
-                        .font(.footnote).foregroundColor(.secondary)
-                }
+                CompressOutputSection(model: model, showOutputPicker: $showOutputPicker)
                 CompressOptionsSection(model: model)
                 CompressPasswordSection(model: model)
-                if model.isCompressing {
-                    CompressProgressSection(model: model)
-                } else {
-                    if let result = model.compressResult {
-                        ExtractResultSection(result: result)
-                    }
-                    Section {
-                        Button(action: { model.startCompression() }) {
-                            Text("开始压缩").font(.headline).frame(maxWidth: .infinity)
-                        }
-                        .disabled(model.compressSources.isEmpty || !model.hasOutputFolder)
-                    }
-                }
+                CompressActionSection(model: model)
                 Section(header: Text("本次日志")) {
                     LogLinesView(lines: model.log)
                 }
