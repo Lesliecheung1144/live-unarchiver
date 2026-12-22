@@ -76,8 +76,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.leslie.liveunarchiver
-        MARKETING_VERSION: "0.3.0"
-        CURRENT_PROJECT_VERSION: "16"
+        MARKETING_VERSION: "0.4.0"
+        CURRENT_PROJECT_VERSION: "17"
         OTHER_LDFLAGS: ["$(inherited)", "-lbz2", "-lz"]
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"

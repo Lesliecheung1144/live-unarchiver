@@ -43,6 +43,7 @@ final class ExtractSession {
     }
     var rarProgress: Progress?
     var sevenZDecoder: PLzmaSDK.Decoder?
+    var sevenZEncoder: PLzmaSDK.Encoder?
     let onLog: (String) -> Void
     let onProgress: (Double, String) -> Void
 
@@ -56,6 +57,7 @@ final class ExtractSession {
         lock.lock(); _cancelled = true; lock.unlock()
         rarProgress?.cancel()
         if let decoder = sevenZDecoder { try? decoder.abort() }
+        if let encoder = sevenZEncoder { try? encoder.abort() }
         onLog("已请求取消…")
     }
 

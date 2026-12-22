@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-// LiveUnarchiver v0.3 — iOS 原生风格 UI（解压 / 历史 / 设置）
+// LiveUnarchiver v0.4 — iOS 原生风格 UI（解压 / 压缩 / 历史 / 设置）
 // Pick an input folder (archives + volumes live there), pick an output folder,
 // extract zip / rar / 7z into a fresh subfolder of the output folder.
 // Nothing is copied into the app container. In LiveContainer this requires
@@ -18,6 +18,7 @@ struct HistoryRecord: Identifiable, Codable {
     var outputName: String
     var message: String
     var logLines: [String]
+    var kind: String? // "解压" / "压缩"; nil for records from v0.3 and earlier
 }
 
 struct ExtractionResult: Identifiable {
@@ -44,10 +45,24 @@ final class Model: ObservableObject {
     @Published var lastResult: ExtractionResult?
     @Published var history: [HistoryRecord] = []
     @Published var commonPasswords: [String] = []
+    // Compression state
+    @Published var compressSources: [URL] = []
+    @Published var compressBaseName: String = ""
+    @Published var compressFormat: CompressFormat = .zip
+    @Published var compressLevel: CompressLevel = .standard
+    @Published var compressPassword: String = ""
+    @Published var splitOption: SplitOption = .none
+    @Published var splitCustomMB: String = "200"
+    @Published var excludeJunk: Bool = true
+    @Published var isCompressing = false
+    @Published var compressProgress: Double = 0
+    @Published var compressProgressText: String = ""
+    @Published var compressResult: ExtractionResult?
 
     private var inputFolderURL: URL?
     private var outputFolderURL: URL?
     private var session: ExtractSession?
+    private var compressSession: ExtractSession?
 
     var selectedArchive: ArchiveEntry? {
         archives.first { $0.id == selectedID }
@@ -73,7 +88,7 @@ final class Model: ObservableObject {
             self?.outputFolderName = url.lastPathComponent
             self?.outputFolderPath = url.path
         }
-        addLog("LiveUnarchiver v0.3.0（zip / rar / 7z，ZIP 编码判断+备用解压器）")
+        addLog("LiveUnarchiver v0.4.0（解压 zip / rar / 7z；压缩 zip / 7z / tar 系列）")
         addLog("LiveContainer 里请确认已开启「修复文件导入」")
     }
 
@@ -296,7 +311,7 @@ final class Model: ObservableObject {
                 let record = HistoryRecord(
                     date: Date(), archiveName: archive.name, formatLabel: archive.format.label,
                     success: finalSuccess, outputName: outputName,
-                    message: finalMessage, logLines: newLines)
+                    message: finalMessage, logLines: newLines, kind: "解压")
                 strongSelf.history.insert(record, at: 0)
                 strongSelf.saveHistory()
             }
@@ -305,6 +320,109 @@ final class Model: ObservableObject {
 
     func cancelExtraction() {
         session?.cancel()
+    }
+
+    // MARK: - Compression
+
+    func pickedCompressSources(_ urls: [URL]) {
+        compressSources = urls
+        compressResult = nil
+        if compressBaseName.isEmpty, let first = urls.first {
+            compressBaseName = (first.lastPathComponent as NSString).deletingPathExtension
+        }
+        addLog("压缩源已选 \(urls.count) 项: \(urls.map { $0.lastPathComponent }.joined(separator: ", "))")
+    }
+
+    func removeCompressSource(at offsets: IndexSet) {
+        for i in offsets.sorted(by: >) { compressSources.remove(at: i) }
+    }
+
+    func startCompression() {
+        guard !isCompressing else { return }
+        guard !compressSources.isEmpty else {
+            addLog("先选要压缩的文件或文件夹")
+            return
+        }
+        guard let output = outputFolderURL else {
+            addLog("先选输出目录")
+            return
+        }
+        let sources = compressSources
+        let format = compressFormat
+        let level = compressLevel
+        let password = compressPassword
+        let splitBytes = splitOption.bytes(customMB: splitCustomMB)
+        if splitOption == .custom && splitBytes <= 0 {
+            addLog("自定义分卷大小无效，请输入 MB 数")
+            return
+        }
+        let baseName = compressBaseName
+        let excludeJunk = self.excludeJunk
+        isCompressing = true
+        compressResult = nil
+        compressProgress = 0
+        compressProgressText = "准备中…"
+        UIApplication.shared.isIdleTimerDisabled = true
+        let logStartCount = log.count
+        let session = ExtractSession(
+            onLog: { [weak self] s in self?.addLog(s) },
+            onProgress: { [weak self] fraction, text in
+                DispatchQueue.main.async {
+                    self?.compressProgress = fraction
+                    self?.compressProgressText = text
+                }
+            })
+        compressSession = session
+        addLog("开始压缩为 \(format.label)（\(level.label)\(password.isEmpty || !format.supportsPassword ? "" : "，带密码")）")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var accessed: [URL] = []
+            for u in sources + [output] {
+                if u.startAccessingSecurityScopedResource() { accessed.append(u) }
+            }
+            defer { accessed.forEach { $0.stopAccessingSecurityScopedResource() } }
+            var finalSuccess = false
+            var finalMessage = ""
+            var outputName = ""
+            do {
+                let outcome = try Compressor(session: session).compress(
+                    sources: sources, outputFolder: output, baseName: baseName,
+                    format: format, level: level, password: password,
+                    splitBytes: splitBytes, excludeJunk: excludeJunk)
+                finalSuccess = true
+                outputName = outcome.outputName
+                let ratio = outcome.totalInputBytes > 0
+                    ? Int(Double(outcome.outputBytes) / Double(outcome.totalInputBytes) * 100) : 0
+                finalMessage = "压缩完成：\(outcome.outputName)"
+                    + (outcome.volumeCount > 1 ? "（共 \(outcome.volumeCount) 卷）" : "")
+                    + "，\(ByteCountFormatter.string(fromByteCount: outcome.totalInputBytes, countStyle: .file))"
+                    + " → \(ByteCountFormatter.string(fromByteCount: outcome.outputBytes, countStyle: .file))"
+                    + "（\(ratio)%）"
+                self?.addLog("✅ \(finalMessage)")
+            } catch {
+                finalMessage = error.localizedDescription
+                self?.addLog("❌ \(finalMessage)")
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let strongSelf = self else { return }
+                strongSelf.isCompressing = false
+                strongSelf.compressSession = nil
+                UIApplication.shared.isIdleTimerDisabled = false
+                strongSelf.compressResult = ExtractionResult(success: finalSuccess, message: finalMessage)
+                let newLines = Array(strongSelf.log.prefix(max(0, strongSelf.log.count - logStartCount)).prefix(300))
+                let record = HistoryRecord(
+                    date: Date(),
+                    archiveName: outputName.isEmpty ? baseName + "." + format.fileExtension : outputName,
+                    formatLabel: format.label, success: finalSuccess,
+                    outputName: outputName, message: finalMessage,
+                    logLines: newLines, kind: "压缩")
+                strongSelf.history.insert(record, at: 0)
+                strongSelf.saveHistory()
+            }
+        }
+    }
+
+    func cancelCompression() {
+        compressSession?.cancel()
     }
 }
 
@@ -327,6 +445,29 @@ struct DocumentPicker: UIViewControllerRepresentable {
         init(onPick: @escaping (URL) -> Void) { self.onPick = onPick }
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
             if let u = urls.first { onPick(u) }
+        }
+    }
+}
+
+struct MultiDocumentPicker: UIViewControllerRepresentable {
+    let onPick: ([URL]) -> Void
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: false)
+        picker.delegate = context.coordinator
+        picker.allowsMultipleSelection = true
+        return picker
+    }
+
+    func updateUIViewController(_ vc: UIDocumentPickerViewController, context: Context) {}
+
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: ([URL]) -> Void
+        init(onPick: @escaping ([URL]) -> Void) { self.onPick = onPick }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if !urls.isEmpty { onPick(urls) }
         }
     }
 }
@@ -599,6 +740,180 @@ struct ExtractSheet: View {
     }
 }
 
+
+struct CompressSourceSection: View {
+    @ObservedObject var model: Model
+    @Binding var showSourcePicker: Bool
+    var body: some View {
+        Section(header: Text("要压缩的文件（\(model.compressSources.count) 项）")) {
+            if model.compressSources.isEmpty {
+                Text("点下面按钮多选文件或文件夹，原文件不会被移动或复制进 app。")
+                    .foregroundColor(.secondary)
+            }
+            ForEach(Array(model.compressSources.enumerated()), id: \.offset) { pair in
+                HStack(spacing: 12) {
+                    IconBadge(systemName: "doc.fill", color: Color.blue)
+                    Text(pair.element.lastPathComponent).lineLimit(2)
+                }
+            }
+            .onDelete { offsets in model.removeCompressSource(at: offsets) }
+            Button(action: { showSourcePicker = true }) {
+                FolderRow(title: "选择文件 / 文件夹", subtitle: "可多选，文件夹会整包包含",
+                          systemName: "plus.circle.fill", color: Color.blue)
+            }
+            .disabled(model.isCompressing)
+        }
+    }
+}
+
+struct CompressOptionsSection: View {
+    @ObservedObject var model: Model
+    var body: some View {
+        Section(header: Text("压缩选项")) {
+            HStack {
+                Text("包名")
+                TextField("包名", text: $model.compressBaseName)
+                    .multilineTextAlignment(.trailing)
+                    .disabled(model.isCompressing)
+                Text("." + model.compressFormat.fileExtension).foregroundColor(.secondary)
+            }
+            Picker("格式", selection: $model.compressFormat) {
+                ForEach(CompressFormat.allCases) { format in
+                    Text(format.label).tag(format)
+                }
+            }
+            .disabled(model.isCompressing)
+            Picker("压缩等级", selection: $model.compressLevel) {
+                ForEach(CompressLevel.allCases) { level in
+                    Text(level.label).tag(level)
+                }
+            }
+            .disabled(model.isCompressing)
+            Picker("分卷", selection: $model.splitOption) {
+                ForEach(SplitOption.allCases) { option in
+                    Text(option.label).tag(option)
+                }
+            }
+            .disabled(model.isCompressing)
+            if model.splitOption == .custom {
+                HStack {
+                    Text("每卷大小")
+                    TextField("MB", text: $model.splitCustomMB)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .disabled(model.isCompressing)
+                    Text("MB").foregroundColor(.secondary)
+                }
+            }
+            Toggle("排除垃圾文件（.DS_Store 等）", isOn: $model.excludeJunk)
+                .disabled(model.isCompressing)
+            if model.splitOption != .none {
+                Text(model.compressFormat == .sevenZ
+                     ? "7z 原生分卷，生成 .7z.001、.002…，选第一卷即可解压。"
+                     : "生成 .001、.002… 切分卷，用 7-Zip 等打开第一卷，或把各卷按顺序拼接还原。")
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+            Text("RAR 是专有格式，没有合法可用的开源压缩库，所以不能创建 RAR（解压 RAR 不受影响）；需要高压缩率或密码请用 7z。")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
+}
+
+struct CompressPasswordSection: View {
+    @ObservedObject var model: Model
+    var body: some View {
+        Section(header: Text("密码")) {
+            if model.compressFormat.supportsPassword {
+                SecureField("密码（没有就留空）", text: $model.compressPassword)
+                    .disabled(model.isCompressing)
+                if !model.commonPasswords.isEmpty {
+                    Menu("从常用密码选取") {
+                        ForEach(Array(model.commonPasswords.enumerated()), id: \.offset) { pair in
+                            Button("常用密码 \(pair.offset + 1)（\(pair.element.count) 位）") {
+                                model.compressPassword = pair.element
+                            }
+                        }
+                        Button("清除密码") { model.compressPassword = "" }
+                    }
+                    .disabled(model.isCompressing)
+                }
+            }
+            Text(model.compressFormat.passwordNote)
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
+}
+
+struct CompressProgressSection: View {
+    @ObservedObject var model: Model
+    var body: some View {
+        Section(header: Text("压缩中")) {
+            ProgressView(value: model.compressProgress)
+            HStack {
+                Text(model.compressProgressText).font(.footnote).foregroundColor(.secondary).lineLimit(2)
+                Spacer()
+                Text("\(Int(model.compressProgress * 100))%").font(.footnote).foregroundColor(.secondary)
+            }
+            Button(action: { model.cancelCompression() }) {
+                Text("取消压缩").foregroundColor(.red)
+            }
+            Text("压缩时请保持 app 在前台，大文件需要一些时间。ZIP 在文件之间响应取消，单个大文件压缩中取消会在该文件完成后生效。")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
+}
+
+struct CompressTab: View {
+    @ObservedObject var model: Model
+    @State private var showSourcePicker = false
+    @State private var showOutputPicker = false
+
+    var body: some View {
+        NavigationView {
+            List {
+                CompressSourceSection(model: model, showSourcePicker: $showSourcePicker)
+                Section(header: Text("输出")) {
+                    Button(action: { showOutputPicker = true }) {
+                        FolderRow(title: "输出目录",
+                                  subtitle: model.hasOutputFolder ? model.outputFolderName : "点选压缩包放哪里",
+                                  systemName: "folder.badge.plus", color: Color.green)
+                    }
+                    .disabled(model.isCompressing)
+                    Text("压缩包直接写进输出目录，不进 app 容器。重名会自动加 -2、-3，不覆盖已有文件。")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+                CompressOptionsSection(model: model)
+                CompressPasswordSection(model: model)
+                if model.isCompressing {
+                    CompressProgressSection(model: model)
+                } else {
+                    if let result = model.compressResult {
+                        ExtractResultSection(result: result)
+                    }
+                    Section {
+                        Button(action: { model.startCompression() }) {
+                            Text("开始压缩").font(.headline).frame(maxWidth: .infinity)
+                        }
+                        .disabled(model.compressSources.isEmpty || !model.hasOutputFolder)
+                    }
+                }
+                Section(header: Text("本次日志")) {
+                    LogLinesView(lines: model.log)
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("压缩")
+            .sheet(isPresented: $showSourcePicker) {
+                MultiDocumentPicker { model.pickedCompressSources($0) }
+            }
+            .sheet(isPresented: $showOutputPicker) {
+                DocumentPicker { model.pickedOutputFolder($0) }
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+}
+
 struct HistoryRow: View {
     let record: HistoryRecord
     var body: some View {
@@ -607,7 +922,7 @@ struct HistoryRow: View {
                 .foregroundColor(record.success ? Color.green : Color.red)
             VStack(alignment: .leading, spacing: 2) {
                 Text(record.archiveName).lineLimit(1)
-                Text(record.formatLabel + " · " + dateText(record.date))
+                Text((record.kind ?? "解压") + " · " + record.formatLabel + " · " + dateText(record.date))
                     .font(.footnote).foregroundColor(.secondary)
             }
         }
@@ -621,7 +936,7 @@ struct HistoryTab: View {
         NavigationView {
             List {
                 if model.history.isEmpty {
-                    Text("还没有解压记录。解压过的压缩包会记录在这里，点开可以看当次日志。")
+                    Text("还没有记录。解压和压缩都会记录在这里，点开可以看当次日志。")
                         .foregroundColor(.secondary)
                 }
                 ForEach(model.history) { record in
@@ -669,6 +984,7 @@ struct HistoryDetail: View {
     var body: some View {
         List {
             Section {
+                InfoRow(title: "类型", value: record.kind ?? "解压")
                 InfoRow(title: "压缩包", value: record.archiveName)
                 InfoRow(title: "格式", value: record.formatLabel)
                 InfoRow(title: "时间", value: dateText(record.date))
@@ -686,7 +1002,7 @@ struct HistoryDetail: View {
             }
         }
         .listStyle(.insetGrouped)
-        .navigationTitle("解压记录")
+        .navigationTitle("记录详情")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -714,7 +1030,7 @@ struct CommonPasswordsSection: View {
                     .disabled(newPassword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
-            Text("只保存在本机 app 内，不上传不同步。解压时密码留空会自动尝试（最多 5 个），左滑可删除。")
+            Text("只保存在本机 app 内，不上传不同步。解压时密码留空会自动尝试（最多 5 个）；压缩时可在压缩页从常用密码中选取。左滑可删除。")
                 .font(.footnote).foregroundColor(.secondary)
         }
     }
@@ -725,7 +1041,7 @@ struct SettingsTab: View {
     @State private var newPassword = ""
 
     var versionText: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         return build.isEmpty ? version : version + " (" + build + ")"
     }
@@ -745,7 +1061,7 @@ struct SettingsTab: View {
                 CommonPasswordsSection(model: model, newPassword: $newPassword)
                 Section(header: Text("关于")) {
                     InfoRow(title: "版本", value: versionText)
-                    InfoRow(title: "支持格式", value: "zip / rar / 7z")
+                    InfoRow(title: "支持格式", value: "解压 zip/rar/7z，压缩 zip/7z/tar 系列")
                     Text("在 LiveContainer 里使用时，请为本 app 开启「修复文件导入」，否则选不了文件夹。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
@@ -764,6 +1080,8 @@ struct ContentView: View {
         TabView {
             ExtractTab(model: model)
                 .tabItem { Label("解压", systemImage: "archivebox.fill") }
+            CompressTab(model: model)
+                .tabItem { Label("压缩", systemImage: "shippingbox.fill") }
             HistoryTab(model: model)
                 .tabItem { Label("历史", systemImage: "clock.arrow.circlepath") }
             SettingsTab(model: model)

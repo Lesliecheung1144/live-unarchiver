@@ -16,3 +16,9 @@ v0.2：选输入文件夹列压缩包，点选一个，选输出目录，解压�
 - 7z: PLzmaSDK — 加密/加密文件名、分卷、文件流、>4GB
 
 编译：GitHub Actions macOS runner，`CODE_SIGNING_ALLOWED=NO`，产出未签名 IPA，导入 LiveContainer。
+
+v0.4：新增「压缩」页签。多选文件/文件夹，选输出目录，包名/格式/等级/密码/分卷/排除垃圾文件，进度与取消，压缩后校验（ZIP/7z 列目录 + SHA-256），历史记录区分压缩/解压。
+- ZIP: SSZipArchive 实例 API，AES 密码、等级 0/6/9、UTF-8 文件名标记；分卷为成品切分 .zip.001…
+- 7z: PLzmaSDK Encoder，LZMA2、密码+加密文件名、原生分卷 .7z.001…
+- TAR / TAR.GZ / TAR.BZ2 / TAR.ZST: 自写流式 ustar/pax + zlib/bzip2/zstd，大文件不进内存；TAR.XZ 经输出目录临时 tar + PLzmaSDK xz
+- TAR 系列不支持密码（格式本身限制）；RAR 创建不支持（专有格式，无合法开源编码库），解压 RAR 不受影响
