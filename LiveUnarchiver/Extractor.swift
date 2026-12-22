@@ -4,12 +4,23 @@ import PLzmaSDK
 import UnrarKit
 
 enum ArchiveFormat: String {
-    case zip, rar, sevenZ
+    case zip, rar, sevenZ, tar, tarGz, tarBz2, tarXz, tarZst
     var label: String {
         switch self {
         case .zip: return "ZIP"
         case .rar: return "RAR"
         case .sevenZ: return "7z"
+        case .tar: return "TAR"
+        case .tarGz: return "TAR.GZ"
+        case .tarBz2: return "TAR.BZ2"
+        case .tarXz: return "TAR.XZ"
+        case .tarZst: return "TAR.ZST"
+        }
+    }
+    var isTarFamily: Bool {
+        switch self {
+        case .tar, .tarGz, .tarBz2, .tarXz, .tarZst: return true
+        case .zip, .rar, .sevenZ: return false
         }
     }
 }
@@ -68,9 +79,26 @@ final class ExtractSession {
 }
 
 enum ArchiveClassifier {
+    /// TAR-family extensions, longest first so ".tar.gz" wins over ".tar".
+    static let tarExtensions: [(String, ArchiveFormat)] = [
+        ("tar.gz", .tarGz), ("tar.bz2", .tarBz2), ("tar.xz", .tarXz),
+        ("tar.zst", .tarZst), ("tgz", .tarGz), ("tbz2", .tarBz2),
+        ("tbz", .tarBz2), ("txz", .tarXz), ("tzst", .tarZst), ("tar", .tar)
+    ]
+
     /// Returns format + whether this file is the first volume, or nil if not an archive we list.
     static func classify(name: String) -> (ArchiveFormat, Bool)? {
         let n = name.lowercased()
+        // TAR family, optionally byte-split: name.tar.gz / name.tar.gz.001 ...
+        var tarStem = n
+        var tarIsFirst = true
+        if n.range(of: #"\.\d{3}$"#, options: .regularExpression) != nil {
+            tarIsFirst = n.hasSuffix(".001")
+            tarStem = String(n.dropLast(4))
+        }
+        for (ext, format) in tarExtensions where tarStem.hasSuffix("." + ext) {
+            return (format, tarIsFirst)
+        }
         // 7z split: name.7z.001 / .002 ...
         if let r = n.range(of: #"\.7z\.(\d{3})$"#, options: .regularExpression) {
             let num = String(n[r]).suffix(3)
@@ -100,7 +128,18 @@ enum ArchiveClassifier {
 
     static func baseName(for name: String, format: ArchiveFormat) -> String {
         var n = name
-        let lower = n.lowercased()
+        var lower = n.lowercased()
+        if format.isTarFamily {
+            if lower.range(of: #"\.\d{3}$"#, options: .regularExpression) != nil {
+                n = String(n.dropLast(4))
+                lower = n.lowercased()
+            }
+            for (ext, _) in tarExtensions where lower.hasSuffix("." + ext) {
+                let stem = String(n.dropLast(ext.count + 1))
+                return stem.isEmpty ? "archive" : stem
+            }
+            return (n as NSString).deletingPathExtension
+        }
         for suffix in [".7z.001", ".zip.001"] where lower.hasSuffix(suffix) {
             n = String(n.dropLast(suffix.count))
             return n
@@ -188,6 +227,12 @@ final class Extractor {
             try extractRar(archive: archive, dest: dest, password: password)
         case .sevenZ:
             try extractSevenZ(archive: archive, inputFolder: inputFolder, dest: dest, password: password)
+        case .tar, .tarGz, .tarBz2, .tarXz, .tarZst:
+            if !password.isEmpty {
+                session.log("TAR 系列不支持密码，已忽略密码")
+            }
+            try TarExtractor(session: session).extract(
+                archive: archive, inputFolder: inputFolder, dest: dest)
         }
 
         let removed = PathSafety.removeEscapingSymlinks(in: dest) { [session] in session.log($0) }

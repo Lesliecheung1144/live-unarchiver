@@ -88,7 +88,7 @@ final class Model: ObservableObject {
             self?.outputFolderName = url.lastPathComponent
             self?.outputFolderPath = url.path
         }
-        addLog("LiveUnarchiver v0.4.0（解压 zip / rar / 7z；压缩 zip / 7z / tar 系列）")
+        addLog("LiveUnarchiver v0.4.1（解压 zip / rar / 7z / tar 系列；压缩 zip / 7z / tar 系列）")
         addLog("LiveContainer 里请确认已开启「修复文件导入」")
     }
 
@@ -239,9 +239,10 @@ final class Model: ObservableObject {
         progressText = "准备中…"
         UIApplication.shared.isIdleTimerDisabled = true
         let enteredPassword = password
-        let candidates: [String] = enteredPassword.isEmpty
-            ? [""] + commonPasswords
-            : [enteredPassword]
+        // TAR has no password support; never waste attempts on it.
+        let candidates: [String] = archive.format.isTarFamily
+            ? [""]
+            : (enteredPassword.isEmpty ? [""] + commonPasswords : [enteredPassword])
         let zipEncodingOption = self.zipEncodingOption
         let logStartCount = log.count
         let session = ExtractSession(
@@ -491,6 +492,11 @@ func formatColor(_ format: ArchiveFormat) -> Color {
     case .zip: return Color.blue
     case .rar: return Color.orange
     case .sevenZ: return Color.purple
+    case .tar: return Color.teal
+    case .tarGz: return Color.green
+    case .tarBz2: return Color.indigo
+    case .tarXz: return Color.pink
+    case .tarZst: return Color.cyan
     }
 }
 
@@ -569,7 +575,7 @@ struct ArchiveListSection: View {
     var body: some View {
         Section(header: Text("压缩包（\(model.archives.count)）")) {
             if model.archives.isEmpty {
-                Text(model.hasInputFolder ? "这个文件夹里没有 zip / rar / 7z 文件" : "先选压缩包所在的文件夹，分卷包的所有分卷要放在同一个文件夹里")
+                Text(model.hasInputFolder ? "这个文件夹里没有 zip / rar / 7z / tar 系列文件" : "先选压缩包所在的文件夹，分卷包的所有分卷要放在同一个文件夹里")
                     .foregroundColor(.secondary)
             }
             ForEach(model.archives) { item in
@@ -642,8 +648,13 @@ struct ExtractOptionsSection: View {
     let archive: ArchiveEntry
     var body: some View {
         Section(header: Text("选项")) {
-            SecureField("密码（没有就留空）", text: $model.password)
-                .disabled(model.isExtracting)
+            if archive.format.isTarFamily {
+                Text("TAR 系列格式本身不支持密码，直接解压即可。")
+                    .font(.footnote).foregroundColor(.secondary)
+            } else {
+                SecureField("密码（没有就留空）", text: $model.password)
+                    .disabled(model.isExtracting)
+            }
             if archive.format == .zip {
                 Picker("ZIP 文件名编码", selection: $model.zipEncodingOption) {
                     ForEach(ZipNameEncodingOption.allCases) { option in
@@ -652,7 +663,7 @@ struct ExtractOptionsSection: View {
                 }
                 .disabled(model.isExtracting)
             }
-            if model.password.isEmpty && !model.commonPasswords.isEmpty {
+            if !archive.format.isTarFamily && model.password.isEmpty && !model.commonPasswords.isEmpty {
                 Text("密码留空时，会自动尝试设置里的 \(model.commonPasswords.count) 个常用密码。")
                     .font(.footnote).foregroundColor(.secondary)
             }
@@ -810,7 +821,7 @@ struct CompressOptionsSection: View {
             if model.splitOption != .none {
                 Text(model.compressFormat == .sevenZ
                      ? "7z 原生分卷，生成 .7z.001、.002…，选第一卷即可解压。"
-                     : "生成 .001、.002… 切分卷，用 7-Zip 等打开第一卷，或把各卷按顺序拼接还原。")
+                     : "生成 .001、.002… 切分卷，在本 app 选第一卷即可解压，也可用 7-Zip 等打开第一卷。")
                     .font(.footnote).foregroundColor(.secondary)
             }
             Text("RAR 是专有格式，没有合法可用的开源压缩库，所以不能创建 RAR（解压 RAR 不受影响）；需要高压缩率或密码请用 7z。")

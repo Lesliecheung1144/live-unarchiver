@@ -22,3 +22,8 @@ v0.4：新增「压缩」页签。多选文件/文件夹，选输出目录，包
 - 7z: PLzmaSDK Encoder，LZMA2、密码+加密文件名、原生分卷 .7z.001…
 - TAR / TAR.GZ / TAR.BZ2 / TAR.ZST: 自写流式 ustar/pax + zlib/bzip2/zstd，大文件不进内存；TAR.XZ 经输出目录临时 tar + PLzmaSDK xz
 - TAR 系列不支持密码（格式本身限制）；RAR 创建不支持（专有格式，无合法开源编码库），解压 RAR 不受影响
+
+v0.4.1：解压补齐 TAR 系列（TAR / TAR.GZ / TAR.BZ2 / TAR.XZ / TAR.ZST，含 .tgz/.tbz2/.txz/.tzst 别名），自己压的 TAR 包自己能解。
+- 流式 ustar/pax/GNU 长名解析，中文文件名 UTF-8（GBK 兜底）；gzip/bzip2/zstd 流式解压，xz 经输出目录临时 tar + PLzmaSDK
+- 分卷 .tar.gz.001… 选第一卷自动拼接；防路径穿越、符号链接逃逸拦截、硬链接仅限包内、重名不覆盖、进度/取消/历史与其它格式一致
+- TAR 系列不支持密码（格式限制）
