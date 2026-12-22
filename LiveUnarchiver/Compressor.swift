@@ -722,30 +722,31 @@ private final class GzipWriter {
     }
 
     private func process(_ data: Data, flush: Int32) throws {
-        var input = [UInt8](data)
+        // Raw allocated buffers (no unsafe-buffer closure):
+        // that call is main-actor isolated in the current SDK and cannot be
+        // used from this synchronous nonisolated background context.
+        let inPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: max(1, data.count))
+        defer { inPtr.deallocate() }
+        if !data.isEmpty { data.copyBytes(to: inPtr, count: data.count) }
         let outSize = 1024 * 1024
-        var outBuf = [UInt8](repeating: 0, count: outSize)
-        try input.withUnsafeMutableBufferPointer { inPtr in
-            stream.next_in = inPtr.baseAddress
-            stream.avail_in = UInt32(input.count)
-            while true {
-                let ret: Int32 = outBuf.withUnsafeMutableBufferPointer { outPtr in
-                    stream.next_out = outPtr.baseAddress
-                    stream.avail_out = UInt32(outSize)
-                    return deflate(&stream, flush)
-                }
-                let produced = outSize - Int(stream.avail_out)
-                if produced > 0 { emit(Data(outBuf[0..<produced])) }
-                if flush == 4 {
-                    if ret == 1 { break } // Z_STREAM_END
-                    guard ret == 0 else { throw ExtractError.message("gzip 压缩失败 zlib=\(ret)") }
-                } else {
-                    guard ret == 0 else { throw ExtractError.message("gzip 压缩失败 zlib=\(ret)") }
-                    if stream.avail_in == 0 { break }
-                }
+        let outPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: outSize)
+        defer { outPtr.deallocate() }
+        stream.next_in = inPtr
+        stream.avail_in = UInt32(data.count)
+        while true {
+            stream.next_out = outPtr
+            stream.avail_out = UInt32(outSize)
+            let ret = deflate(&stream, flush)
+            let produced = outSize - Int(stream.avail_out)
+            if produced > 0 { emit(Data(bytes: outPtr, count: produced)) }
+            if flush == 4 {
+                if ret == 1 { break } // Z_STREAM_END
+                guard ret == 0 else { throw ExtractError.message("gzip 压缩失败 zlib=\(ret)") }
+            } else {
+                guard ret == 0 else { throw ExtractError.message("gzip 压缩失败 zlib=\(ret)") }
+                if stream.avail_in == 0 { break }
             }
         }
-        withExtendedLifetime(input) {}
     }
 }
 
@@ -798,32 +799,29 @@ private final class Bzip2Writer {
     }
 
     private func process(_ data: Data, action: Int32) throws {
-        var input = [UInt8](data)
+        // Raw allocated buffers, same reason as GzipWriter.process above.
+        let inPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: max(1, data.count))
+        defer { inPtr.deallocate() }
+        if !data.isEmpty { data.copyBytes(to: inPtr, count: data.count) }
         let outSize = 1024 * 1024
-        var outBuf = [UInt8](repeating: 0, count: outSize)
-        try input.withUnsafeMutableBufferPointer { inPtr in
-            stream.next_in = UnsafeMutableRawPointer(inPtr.baseAddress)?
-                .assumingMemoryBound(to: CChar.self)
-            stream.avail_in = UInt32(input.count)
-            while true {
-                let ret: Int32 = outBuf.withUnsafeMutableBufferPointer { outPtr in
-                    stream.next_out = UnsafeMutableRawPointer(outPtr.baseAddress)?
-                        .assumingMemoryBound(to: CChar.self)
-                    stream.avail_out = UInt32(outSize)
-                    return BZ2_bzCompress(&stream, action)
-                }
-                let produced = outSize - Int(stream.avail_out)
-                if produced > 0 { emit(Data(outBuf[0..<produced])) }
-                if action == 2 {
-                    if ret == 4 { break } // BZ_STREAM_END
-                    guard ret == 3 else { throw ExtractError.message("bzip2 压缩失败 code=\(ret)") }
-                } else {
-                    guard ret == 1 else { throw ExtractError.message("bzip2 压缩失败 code=\(ret)") }
-                    if stream.avail_in == 0 { break }
-                }
+        let outPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: outSize)
+        defer { outPtr.deallocate() }
+        stream.next_in = UnsafeMutableRawPointer(inPtr).assumingMemoryBound(to: CChar.self)
+        stream.avail_in = UInt32(data.count)
+        while true {
+            stream.next_out = UnsafeMutableRawPointer(outPtr).assumingMemoryBound(to: CChar.self)
+            stream.avail_out = UInt32(outSize)
+            let ret = BZ2_bzCompress(&stream, action)
+            let produced = outSize - Int(stream.avail_out)
+            if produced > 0 { emit(Data(bytes: outPtr, count: produced)) }
+            if action == 2 {
+                if ret == 4 { break } // BZ_STREAM_END
+                guard ret == 3 else { throw ExtractError.message("bzip2 压缩失败 code=\(ret)") }
+            } else {
+                guard ret == 1 else { throw ExtractError.message("bzip2 压缩失败 code=\(ret)") }
+                if stream.avail_in == 0 { break }
             }
         }
-        withExtendedLifetime(input) {}
     }
 }
 
