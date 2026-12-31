@@ -115,7 +115,7 @@ final class Model: ObservableObject {
             self?.deleteFolderPath = url.path
             self?.listDeleteCandidates()
         }
-        addLog("LiveUnarchiver v0.5.2（解压 zip / rar / 7z / tar 系列；压缩 zip / 7z / tar 系列；永久删除带进度）")
+        addLog("LiveUnarchiver v0.5.3（解压 zip / rar / 7z / tar 系列；压缩 zip / 7z / tar 系列；永久删除带进度）")
         addLog("LiveContainer 里请确认已开启「修复文件导入」")
     }
 
@@ -1599,7 +1599,7 @@ struct SettingsTab: View {
     @State private var newPassword = ""
 
     var versionText: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.2"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.3"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         return build.isEmpty ? version : version + " (" + build + ")"
     }

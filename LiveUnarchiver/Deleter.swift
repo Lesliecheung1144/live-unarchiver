@@ -217,9 +217,17 @@ enum Deleter {
         // folder can become undeletable even in the Files app trash.
         // Restore write permission on every folder in the plan first;
         // these items are already confirmed for permanent deletion.
+        var permissionNote: String?
         for item in plan.items where item.isDirectory {
             if cancelFlag.cancelled { break }
-            makeWritable(item.url, isDirectory: true)
+            let errors = makeWritable(item.url, isDirectory: true)
+            if permissionNote == nil, let first = errors.first {
+                permissionNote = "改权限失败「\(item.url.lastPathComponent)」：\(first)"
+                    + "（\(diagnostics(item.url))）"
+            }
+        }
+        if let permissionNote = permissionNote {
+            failures.append(permissionNote)
         }
 
         for item in plan.items {
@@ -273,16 +281,50 @@ enum Deleter {
             // Read-only parent folder or locked file: restore write
             // permission on the item and its parent, then retry once.
             if code == EACCES || code == EPERM {
-                makeWritable(item.url.deletingLastPathComponent(), isDirectory: true)
-                makeWritable(item.url, isDirectory: item.isDirectory)
-                if let retryCode = attemptRemove(item) {
-                    return describe(retryCode)
-                }
-                return nil
+                _ = makeWritable(item.url.deletingLastPathComponent(), isDirectory: true)
+                _ = makeWritable(item.url, isDirectory: item.isDirectory)
+                if attemptRemove(item) == nil { return nil }
+                // Last resort: coordinated deletion through the system
+                // file provider, which can succeed where raw unlink is
+                // refused. Files only, or folders verified empty first,
+                // so nothing unconfirmed is removed recursively.
+                if coordinatedRemove(item) { return nil }
+                return describe(code)
+                    + "（父文件夹 \(diagnostics(item.url.deletingLastPathComponent()))）"
             }
             return describe(code)
         }
         return nil
+    }
+
+    private static func coordinatedRemove(_ item: DeleteItem) -> Bool {
+        if item.isDirectory {
+            let children = try? FileManager.default.contentsOfDirectory(
+                atPath: item.url.path)
+            guard children?.isEmpty == true else { return false }
+        }
+        var coordinatorError: NSError?
+        var removed = false
+        NSFileCoordinator().coordinate(
+            writingItemAt: item.url, options: .forDeleting,
+            error: &coordinatorError) { url in
+            removed = (try? FileManager.default.removeItem(at: url)) != nil
+        }
+        return removed
+    }
+
+    /// Permission/owner/flags snapshot for failure logs, e.g.
+    /// "mode=0555 uid=501 flags=0 writable=false".
+    private static func diagnostics(_ url: URL) -> String {
+        var st = stat()
+        let ok: Int32 = url.withUnsafeFileSystemRepresentation { path in
+            guard let path = path else { return -1 }
+            return stat(path, &st)
+        }
+        guard ok == 0 else { return "stat 失败" }
+        let mode = String(st.st_mode & 0o7777, radix: 8)
+        let writable = FileManager.default.isWritableFile(atPath: url.path)
+        return "mode=0\(mode) uid=\(st.st_uid) flags=\(st.st_flags) writable=\(writable)"
     }
 
     /// Returns nil on success, or the errno on failure.
@@ -301,14 +343,22 @@ enum Deleter {
         return String(cString: strerror(code))
     }
 
-    /// Best-effort: clear the immutable lock and restore owner write
-    /// permission. Failures are ignored; the delete retry reports the
-    /// real error if this did not help.
-    private static func makeWritable(_ url: URL, isDirectory: Bool) {
-        let fm = FileManager.default
-        try? fm.setAttributes([.immutable: false], ofItemAtPath: url.path)
-        try? fm.setAttributes(
-            [.posixPermissions: isDirectory ? 0o755 : 0o644],
-            ofItemAtPath: url.path)
+    /// Clear the immutable lock and restore owner write permission,
+    /// via syscalls directly. Returns error descriptions (empty on
+    /// success) so failures can be logged instead of swallowed.
+    @discardableResult
+    private static func makeWritable(_ url: URL, isDirectory: Bool) -> [String] {
+        var errors: [String] = []
+        let mode: mode_t = isDirectory ? 0o755 : 0o644
+        url.withUnsafeFileSystemRepresentation { path in
+            guard let path = path else { return }
+            if chflags(path, 0) != 0 {
+                errors.append("chflags: \(String(cString: strerror(errno)))")
+            }
+            if chmod(path, mode) != 0 {
+                errors.append("chmod: \(String(cString: strerror(errno)))")
+            }
+        }
+        return errors
     }
 }
