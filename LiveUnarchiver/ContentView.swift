@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-// LiveUnarchiver v0.4 — iOS 原生风格 UI（解压 / 压缩 / 历史 / 设置）
+// LiveUnarchiver v0.5 — iOS 原生风格 UI（解压 / 压缩 / 删除 / 历史 / 设置）
 // Pick an input folder (archives + volumes live there), pick an output folder,
 // extract zip / rar / 7z into a fresh subfolder of the output folder.
 // Nothing is copied into the app container. In LiveContainer this requires
@@ -18,7 +18,7 @@ struct HistoryRecord: Identifiable, Codable {
     var outputName: String
     var message: String
     var logLines: [String]
-    var kind: String? // "解压" / "压缩"; nil for records from v0.3 and earlier
+    var kind: String? // "解压" / "压缩" / "删除"; nil for records from v0.3 and earlier
 }
 
 struct ExtractionResult: Identifiable {
@@ -58,17 +58,34 @@ final class Model: ObservableObject {
     @Published var compressProgress: Double = 0
     @Published var compressProgressText: String = ""
     @Published var compressResult: ExtractionResult?
+    // Deletion state (permanent, with progress; see Deleter.swift)
+    @Published var deleteFolderName: String = "未选择"
+    @Published var deleteFolderPath: String = ""
+    @Published var deleteCandidates: [DeleteCandidate] = []
+    @Published var selectedDeleteIDs: Set<String> = []
+    @Published var isScanningDelete = false
+    @Published var deleteScanText: String = ""
+    @Published var showDeleteConfirm = false
+    @Published var isDeleting = false
+    @Published var deleteProgress: Double = 0
+    @Published var deleteProgressText: String = ""
+    @Published var deleteResult: ExtractionResult?
 
     private var inputFolderURL: URL?
     private var outputFolderURL: URL?
+    private var deleteFolderURL: URL?
     private var session: ExtractSession?
     private var compressSession: ExtractSession?
+    private var deleteCancelFlag: DeleteCancelFlag?
+    private(set) var pendingDeletePlan: DeletePlan?
 
     var selectedArchive: ArchiveEntry? {
         archives.first { $0.id == selectedID }
     }
     var hasInputFolder: Bool { inputFolderURL != nil }
     var hasOutputFolder: Bool { outputFolderURL != nil }
+    var hasDeleteFolder: Bool { deleteFolderURL != nil }
+    var isDeleteBusy: Bool { isScanningDelete || isDeleting }
 
     init() {
         if let raw = UserDefaults.standard.string(forKey: "zipEncodingOption"),
@@ -88,7 +105,13 @@ final class Model: ObservableObject {
             self?.outputFolderName = url.lastPathComponent
             self?.outputFolderPath = url.path
         }
-        addLog("LiveUnarchiver v0.4.1（解压 zip / rar / 7z / tar 系列；压缩 zip / 7z / tar 系列）")
+        restoreBookmark(key: "deleteFolderBookmark", label: "删除所在文件夹") { [weak self] url in
+            self?.deleteFolderURL = url
+            self?.deleteFolderName = url.lastPathComponent
+            self?.deleteFolderPath = url.path
+            self?.listDeleteCandidates()
+        }
+        addLog("LiveUnarchiver v0.5.0（解压 zip / rar / 7z / tar 系列；压缩 zip / 7z / tar 系列；永久删除带进度）")
         addLog("LiveContainer 里请确认已开启「修复文件导入」")
     }
 
@@ -120,6 +143,41 @@ final class Model: ObservableObject {
             self?.outputFolderName = u.lastPathComponent
             self?.outputFolderPath = u.path
         }
+    }
+
+    func pickedDeleteFolder(_ url: URL) {
+        handlePickedFolder(url, label: "删除所在文件夹", key: "deleteFolderBookmark") { [weak self] u in
+            self?.deleteFolderURL = u
+            self?.deleteFolderName = u.lastPathComponent
+            self?.deleteFolderPath = u.path
+            self?.selectedDeleteIDs = []
+            self?.deleteResult = nil
+            self?.listDeleteCandidates()
+        }
+    }
+
+    /// Borrow the already-picked input/output folder as the delete parent
+    /// (extracted folders live in the output folder, archives in the input
+    /// folder). In-memory only; picking a folder in the delete tab is what
+    /// gets remembered across launches.
+    func useInputFolderForDelete() {
+        guard let url = inputFolderURL else { return }
+        adoptDeleteFolder(url, label: "输入文件夹")
+    }
+
+    func useOutputFolderForDelete() {
+        guard let url = outputFolderURL else { return }
+        adoptDeleteFolder(url, label: "输出目录")
+    }
+
+    private func adoptDeleteFolder(_ url: URL, label: String) {
+        deleteFolderURL = url
+        deleteFolderName = url.lastPathComponent
+        deleteFolderPath = url.path
+        selectedDeleteIDs = []
+        deleteResult = nil
+        addLog("删除所在文件夹: \(url.lastPathComponent)（借用\(label)）")
+        listDeleteCandidates()
     }
 
     private func handlePickedFolder(_ url: URL, label: String, key: String, assign: (URL) -> Void) {
@@ -221,6 +279,10 @@ final class Model: ObservableObject {
 
     func startExtraction() {
         guard !isExtracting else { return }
+        guard !isDeleteBusy else {
+            addLog("正在删除，等删除结束再解压")
+            return
+        }
         guard let archive = selectedArchive else {
             addLog("先点选一个压缩包")
             return
@@ -340,6 +402,10 @@ final class Model: ObservableObject {
 
     func startCompression() {
         guard !isCompressing else { return }
+        guard !isDeleteBusy else {
+            addLog("正在删除，等删除结束再压缩")
+            return
+        }
         guard !compressSources.isEmpty else {
             addLog("先选要压缩的文件或文件夹")
             return
@@ -424,6 +490,177 @@ final class Model: ObservableObject {
 
     func cancelCompression() {
         compressSession?.cancel()
+    }
+
+    // MARK: - Permanent deletion (with progress, never via Recently Deleted)
+
+    func listDeleteCandidates() {
+        guard let folder = deleteFolderURL else { return }
+        let ok = folder.startAccessingSecurityScopedResource()
+        defer { if ok { folder.stopAccessingSecurityScopedResource() } }
+        do {
+            // Hidden items included: they take space too, and hiding them
+            // would leave folders that can never be fully removed.
+            let urls = try FileManager.default.contentsOfDirectory(
+                at: folder,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey],
+                options: [])
+            var candidates: [DeleteCandidate] = []
+            for u in urls {
+                let values = try? u.resourceValues(
+                    forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey])
+                let isDir = values?.isDirectory == true && values?.isSymbolicLink != true
+                candidates.append(DeleteCandidate(
+                    id: u.path, url: u, name: u.lastPathComponent,
+                    isDirectory: isDir,
+                    fileSize: isDir ? 0 : Int64(values?.fileSize ?? 0)))
+            }
+            candidates.sort {
+                if $0.isDirectory != $1.isDirectory { return $0.isDirectory }
+                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+            }
+            deleteCandidates = candidates
+            selectedDeleteIDs = selectedDeleteIDs.intersection(Set(candidates.map { $0.id }))
+            addLog("删除所在文件夹「\(folder.lastPathComponent)」共 \(candidates.count) 项")
+        } catch {
+            addLog("列删除目录失败: \(error.localizedDescription)")
+        }
+    }
+
+    func toggleDeleteSelection(_ candidate: DeleteCandidate) {
+        if selectedDeleteIDs.contains(candidate.id) {
+            selectedDeleteIDs.remove(candidate.id)
+        } else {
+            selectedDeleteIDs.insert(candidate.id)
+        }
+        deleteResult = nil
+    }
+
+    /// Phase 1: recursive count/size of the selection, then the
+    /// confirmation sheet. Nothing is deleted in this phase.
+    func startDeleteScan() {
+        guard !isDeleteBusy else { return }
+        guard !isExtracting && !isCompressing else {
+            addLog("正在解压/压缩，等它结束再删除")
+            return
+        }
+        guard let folder = deleteFolderURL else {
+            addLog("先选要删的东西所在的文件夹")
+            return
+        }
+        let targets = deleteCandidates.filter { selectedDeleteIDs.contains($0.id) }
+        guard !targets.isEmpty else {
+            addLog("先勾选要删除的项目")
+            return
+        }
+        isScanningDelete = true
+        deleteResult = nil
+        pendingDeletePlan = nil
+        deleteScanText = "统计中…"
+        UIApplication.shared.isIdleTimerDisabled = true
+        let flag = DeleteCancelFlag()
+        deleteCancelFlag = flag
+        addLog("统计要删除的 \(targets.count) 项: \(targets.map { $0.name }.joined(separator: ", "))")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let ok = folder.startAccessingSecurityScopedResource()
+            defer { if ok { folder.stopAccessingSecurityScopedResource() } }
+            do {
+                let plan = try Deleter.scan(parent: folder, targets: targets, cancelFlag: flag) { count, bytes in
+                    DispatchQueue.main.async {
+                        self?.deleteScanText = "已统计 \(count) 个项目，"
+                            + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+                    }
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let strongSelf = self else { return }
+                    strongSelf.isScanningDelete = false
+                    UIApplication.shared.isIdleTimerDisabled = false
+                    strongSelf.pendingDeletePlan = plan
+                    strongSelf.addLog("统计完成: \(plan.fileCount) 个文件、\(plan.directoryCount) 个文件夹，合计 \(plan.totalSizeText)")
+                    strongSelf.showDeleteConfirm = true
+                }
+            } catch {
+                let message = error.localizedDescription
+                DispatchQueue.main.async { [weak self] in
+                    guard let strongSelf = self else { return }
+                    strongSelf.isScanningDelete = false
+                    UIApplication.shared.isIdleTimerDisabled = false
+                    strongSelf.deleteResult = ExtractionResult(success: false, message: message)
+                    strongSelf.addLog("❌ \(message)")
+                    strongSelf.listDeleteCandidates()
+                }
+            }
+        }
+    }
+
+    func cancelPendingDelete() {
+        pendingDeletePlan = nil
+        showDeleteConfirm = false
+        addLog("已取消删除，没有删任何东西")
+    }
+
+    /// Phase 2: the user confirmed on the sheet. Permanent removal,
+    /// one item at a time, with progress.
+    func confirmDelete() {
+        guard !isDeleting, let plan = pendingDeletePlan, let folder = deleteFolderURL else { return }
+        showDeleteConfirm = false
+        isDeleting = true
+        deleteResult = nil
+        deleteProgress = 0
+        deleteProgressText = "准备删除…"
+        UIApplication.shared.isIdleTimerDisabled = true
+        let flag = DeleteCancelFlag()
+        deleteCancelFlag = flag
+        let logStartCount = log.count
+        addLog("开始永久删除 \(plan.topNames.joined(separator: ", "))（共 \(plan.totalCount) 个项目，\(plan.totalSizeText)）")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let ok = folder.startAccessingSecurityScopedResource()
+            defer { if ok { folder.stopAccessingSecurityScopedResource() } }
+            let outcome = Deleter.delete(plan: plan, cancelFlag: flag) { fraction, text in
+                DispatchQueue.main.async {
+                    self?.deleteProgress = fraction
+                    self?.deleteProgressText = text
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let strongSelf = self else { return }
+                strongSelf.isDeleting = false
+                strongSelf.pendingDeletePlan = nil
+                UIApplication.shared.isIdleTimerDisabled = false
+                let success = !outcome.cancelled && outcome.failureCount == 0
+                var message: String
+                if outcome.cancelled {
+                    message = "已取消删除：删掉了 \(outcome.deletedCount)/\(outcome.totalCount) 个项目，释放 \(outcome.freedSizeText)，剩下 \(outcome.remainingCount) 个"
+                        + (outcome.failureCount > 0 ? "（其中 \(outcome.failureCount) 个试过没删掉）" : "没动")
+                } else if outcome.failureCount > 0 {
+                    message = "删掉了 \(outcome.deletedCount)/\(outcome.totalCount) 个项目，释放 \(outcome.freedSizeText)；\(outcome.failureCount) 个没删掉（可能正被占用，或统计后又新增了文件），刷新列表后可再试"
+                } else {
+                    message = "已永久删除 \(plan.topNames.joined(separator: ", "))，共 \(outcome.deletedCount) 个项目，释放 \(outcome.freedSizeText)，不进「最近删除」"
+                }
+                strongSelf.deleteResult = ExtractionResult(success: success, message: message)
+                strongSelf.addLog((success ? "✅ " : "⚠️ ") + message)
+                for failure in outcome.firstFailures {
+                    strongSelf.addLog("没删掉: \(failure)")
+                }
+                let namesSummary = plan.topNames.count > 3
+                    ? plan.topNames.prefix(3).joined(separator: ", ") + " 等 \(plan.topNames.count) 项"
+                    : plan.topNames.joined(separator: ", ")
+                let newLines = Array(strongSelf.log.prefix(max(0, strongSelf.log.count - logStartCount)).prefix(300))
+                let record = HistoryRecord(
+                    date: Date(), archiveName: namesSummary, formatLabel: "永久删除",
+                    success: success, outputName: plan.parentName,
+                    message: message, logLines: newLines, kind: "删除")
+                strongSelf.history.insert(record, at: 0)
+                strongSelf.saveHistory()
+                strongSelf.selectedDeleteIDs = []
+                strongSelf.listDeleteCandidates()
+            }
+        }
+    }
+
+    func cancelDelete() {
+        deleteCancelFlag?.cancel()
+        addLog("已请求取消删除…")
     }
 }
 
@@ -942,6 +1179,202 @@ struct CompressTab: View {
     }
 }
 
+struct DeleteCandidateRow: View {
+    let candidate: DeleteCandidate
+    let selected: Bool
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                .font(.system(size: 22))
+                .foregroundColor(selected ? Color.red : Color.secondary)
+            IconBadge(systemName: candidate.isDirectory ? "folder.fill" : "doc.fill",
+                      color: candidate.isDirectory ? Color.blue : Color.gray)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(candidate.name).foregroundColor(.primary).lineLimit(2)
+                Text(candidate.subtitle).font(.footnote).foregroundColor(.secondary)
+            }
+            Spacer()
+        }
+    }
+}
+
+struct DeleteFolderSection: View {
+    @ObservedObject var model: Model
+    @Binding var showFolderPicker: Bool
+    var body: some View {
+        Section(header: Text("所在文件夹")) {
+            Button(action: { showFolderPicker = true }) {
+                FolderRow(title: "选择所在文件夹",
+                          subtitle: model.hasDeleteFolder ? model.deleteFolderName : "点选要删的东西在哪个文件夹里",
+                          systemName: "folder.fill", color: Color.red)
+            }
+            .disabled(model.isDeleteBusy)
+            if model.hasInputFolder {
+                Button("用输入文件夹（\(model.inputFolderName)）") {
+                    model.useInputFolderForDelete()
+                }
+                .disabled(model.isDeleteBusy)
+            }
+            if model.hasOutputFolder {
+                Button("用输出目录（\(model.outputFolderName)）") {
+                    model.useOutputFolderForDelete()
+                }
+                .disabled(model.isDeleteBusy)
+            }
+            Text("选要删的东西所在的文件夹，在下面勾选它。删除是永久的：直接从本机移除，不进「最近删除」，无法恢复。")
+                .font(.footnote).foregroundColor(.secondary)
+        }
+    }
+}
+
+struct DeleteListSection: View {
+    @ObservedObject var model: Model
+    var body: some View {
+        Section(header: Text("项目（\(model.deleteCandidates.count)）· 已选 \(model.selectedDeleteIDs.count)")) {
+            if model.deleteCandidates.isEmpty {
+                Text(model.hasDeleteFolder ? "这个文件夹是空的" : "先选所在文件夹，这里会列出里面的文件和文件夹，点选勾上要删的（可多选）")
+                    .foregroundColor(.secondary)
+            }
+            ForEach(model.deleteCandidates) { candidate in
+                Button(action: { model.toggleDeleteSelection(candidate) }) {
+                    DeleteCandidateRow(candidate: candidate,
+                                       selected: model.selectedDeleteIDs.contains(candidate.id))
+                }
+                .disabled(model.isDeleteBusy)
+            }
+        }
+    }
+}
+
+struct DeleteActionSection: View {
+    @ObservedObject var model: Model
+    var body: some View {
+        if model.isScanningDelete {
+            Section(header: Text("统计中")) {
+                HStack(spacing: 12) {
+                    ProgressView()
+                    Text(model.deleteScanText).font(.footnote).foregroundColor(.secondary)
+                }
+                Button(action: { model.cancelDelete() }) {
+                    Text("取消统计").foregroundColor(.red)
+                }
+                Text("正在数文件个数和总大小，还没有删任何东西。")
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+        } else if model.isDeleting {
+            Section(header: Text("删除中")) {
+                ProgressView(value: model.deleteProgress)
+                HStack {
+                    Text(model.deleteProgressText).font(.footnote).foregroundColor(.secondary).lineLimit(2)
+                    Spacer()
+                    Text("\(Int(model.deleteProgress * 100))%").font(.footnote).foregroundColor(.secondary)
+                }
+                Button(action: { model.cancelDelete() }) {
+                    Text("取消删除").foregroundColor(.red)
+                }
+                Text("请保持 app 在前台。取消的话，已删的删了，剩下的留着。")
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+        } else {
+            if let result = model.deleteResult {
+                ExtractResultSection(result: result)
+            }
+            Section {
+                Button(action: { model.startDeleteScan() }) {
+                    Text("统计并删除（已选 \(model.selectedDeleteIDs.count) 项）")
+                        .font(.headline).foregroundColor(.red).frame(maxWidth: .infinity)
+                }
+                .disabled(model.selectedDeleteIDs.isEmpty)
+                Text("先统计文件数和总大小，确认后才开始删。")
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+        }
+    }
+}
+
+struct DeleteConfirmSheet: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+        NavigationView {
+            List {
+                if let plan = model.pendingDeletePlan {
+                    Section(header: Text("将永久删除")) {
+                        ForEach(Array(plan.topNames.enumerated()), id: \.offset) { pair in
+                            HStack(spacing: 12) {
+                                IconBadge(systemName: "trash.fill", color: Color.red)
+                                Text(pair.element).lineLimit(2)
+                            }
+                        }
+                        InfoRow(title: "所在文件夹", value: plan.parentName)
+                        InfoRow(title: "文件", value: "\(plan.fileCount) 个")
+                        InfoRow(title: "文件夹", value: "\(plan.directoryCount) 个")
+                        InfoRow(title: "合计", value: plan.totalSizeText)
+                    }
+                    Section {
+                        Text("这是永久删除：直接从本机移除，不进「最近删除」，删完无法恢复。若选的是 iCloud 文件夹，云端也会一起删。")
+                            .foregroundColor(.red)
+                        Button(action: { model.confirmDelete() }) {
+                            Text("永久删除").font(.headline).foregroundColor(.red)
+                                .frame(maxWidth: .infinity)
+                        }
+                        Button(action: { model.cancelPendingDelete() }) {
+                            Text("取消").frame(maxWidth: .infinity)
+                        }
+                    }
+                } else {
+                    Text("没有待确认的删除").foregroundColor(.secondary)
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("确认删除")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+        .navigationViewStyle(.stack)
+    }
+}
+
+struct DeleteTab: View {
+    @ObservedObject var model: Model
+    @State private var showFolderPicker = false
+
+    var body: some View {
+        NavigationView {
+            List {
+                DeleteFolderSection(model: model, showFolderPicker: $showFolderPicker)
+                DeleteListSection(model: model)
+                DeleteActionSection(model: model)
+                Section(header: Text("本次日志")) {
+                    LogLinesView(lines: model.log)
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("删除")
+            .navigationBarItems(trailing: refreshButton)
+            .sheet(isPresented: $showFolderPicker) {
+                DocumentPicker { model.pickedDeleteFolder($0) }
+            }
+            .sheet(isPresented: $model.showDeleteConfirm, onDismiss: {
+                // Swipe-to-dismiss must clean up like the 取消 button does;
+                // confirming sets isDeleting first, so it is not affected.
+                if !model.isDeleting && model.pendingDeletePlan != nil {
+                    model.cancelPendingDelete()
+                }
+            }) {
+                DeleteConfirmSheet(model: model)
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private var refreshButton: some View {
+        Button(action: { model.listDeleteCandidates() }) {
+            Image(systemName: "arrow.clockwise")
+        }
+        .disabled(!model.hasDeleteFolder || model.isDeleteBusy)
+    }
+}
+
 struct HistoryRow: View {
     let record: HistoryRecord
     var body: some View {
@@ -964,7 +1397,7 @@ struct HistoryTab: View {
         NavigationView {
             List {
                 if model.history.isEmpty {
-                    Text("还没有记录。解压和压缩都会记录在这里，点开可以看当次日志。")
+                    Text("还没有记录。解压、压缩和删除都会记录在这里，点开可以看当次日志。")
                         .foregroundColor(.secondary)
                 }
                 ForEach(model.history) { record in
@@ -1013,12 +1446,12 @@ struct HistoryDetail: View {
         List {
             Section {
                 InfoRow(title: "类型", value: record.kind ?? "解压")
-                InfoRow(title: "压缩包", value: record.archiveName)
+                InfoRow(title: record.kind == "删除" ? "删除对象" : "压缩包", value: record.archiveName)
                 InfoRow(title: "格式", value: record.formatLabel)
                 InfoRow(title: "时间", value: dateText(record.date))
                 InfoRow(title: "结果", value: record.success ? "成功" : "失败")
                 if !record.outputName.isEmpty {
-                    InfoRow(title: "输出文件夹", value: record.outputName)
+                    InfoRow(title: record.kind == "删除" ? "所在文件夹" : "输出文件夹", value: record.outputName)
                 }
                 Text(record.message).font(.footnote).foregroundColor(.secondary)
             }
@@ -1069,7 +1502,7 @@ struct SettingsTab: View {
     @State private var newPassword = ""
 
     var versionText: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         return build.isEmpty ? version : version + " (" + build + ")"
     }
@@ -1089,7 +1522,7 @@ struct SettingsTab: View {
                 CommonPasswordsSection(model: model, newPassword: $newPassword)
                 Section(header: Text("关于")) {
                     InfoRow(title: "版本", value: versionText)
-                    InfoRow(title: "支持格式", value: "解压 zip/rar/7z，压缩 zip/7z/tar 系列")
+                    InfoRow(title: "支持格式", value: "解压 zip/rar/7z/tar，压缩 zip/7z/tar，永久删除带进度")
                     Text("在 LiveContainer 里使用时，请为本 app 开启「修复文件导入」，否则选不了文件夹。")
                         .font(.footnote).foregroundColor(.secondary)
                 }
@@ -1110,6 +1543,8 @@ struct ContentView: View {
                 .tabItem { Label("解压", systemImage: "archivebox.fill") }
             CompressTab(model: model)
                 .tabItem { Label("压缩", systemImage: "shippingbox.fill") }
+            DeleteTab(model: model)
+                .tabItem { Label("删除", systemImage: "trash.fill") }
             HistoryTab(model: model)
                 .tabItem { Label("历史", systemImage: "clock.arrow.circlepath") }
             SettingsTab(model: model)
