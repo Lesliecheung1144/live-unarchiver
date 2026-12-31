@@ -61,6 +61,7 @@ final class Model: ObservableObject {
     // Deletion state (permanent, with progress; see Deleter.swift)
     @Published var deleteFolderName: String = "未选择"
     @Published var deleteFolderPath: String = ""
+    @Published var deleteCurrentName: String = "" // subfolder being browsed; "" = picked folder itself
     @Published var deleteCandidates: [DeleteCandidate] = []
     @Published var selectedDeleteIDs: Set<String> = []
     @Published var isScanningDelete = false
@@ -73,7 +74,8 @@ final class Model: ObservableObject {
 
     private var inputFolderURL: URL?
     private var outputFolderURL: URL?
-    private var deleteFolderURL: URL?
+    private var deleteFolderURL: URL? // picked folder; its security scope covers subfolders
+    private var deleteCurrentURL: URL? // browsed subfolder under deleteFolderURL; nil = the picked folder
     private var session: ExtractSession?
     private var compressSession: ExtractSession?
     private var deleteCancelFlag: DeleteCancelFlag?
@@ -86,6 +88,8 @@ final class Model: ObservableObject {
     var hasOutputFolder: Bool { outputFolderURL != nil }
     var hasDeleteFolder: Bool { deleteFolderURL != nil }
     var isDeleteBusy: Bool { isScanningDelete || isDeleting }
+    var isInDeleteSubfolder: Bool { deleteCurrentURL != nil }
+    private var currentDeleteURL: URL? { deleteCurrentURL ?? deleteFolderURL }
 
     init() {
         if let raw = UserDefaults.standard.string(forKey: "zipEncodingOption"),
@@ -111,7 +115,7 @@ final class Model: ObservableObject {
             self?.deleteFolderPath = url.path
             self?.listDeleteCandidates()
         }
-        addLog("LiveUnarchiver v0.5.0（解压 zip / rar / 7z / tar 系列；压缩 zip / 7z / tar 系列；永久删除带进度）")
+        addLog("LiveUnarchiver v0.5.1（解压 zip / rar / 7z / tar 系列；压缩 zip / 7z / tar 系列；永久删除带进度）")
         addLog("LiveContainer 里请确认已开启「修复文件导入」")
     }
 
@@ -150,6 +154,8 @@ final class Model: ObservableObject {
             self?.deleteFolderURL = u
             self?.deleteFolderName = u.lastPathComponent
             self?.deleteFolderPath = u.path
+            self?.deleteCurrentURL = nil
+            self?.deleteCurrentName = ""
             self?.selectedDeleteIDs = []
             self?.deleteResult = nil
             self?.listDeleteCandidates()
@@ -174,6 +180,8 @@ final class Model: ObservableObject {
         deleteFolderURL = url
         deleteFolderName = url.lastPathComponent
         deleteFolderPath = url.path
+        deleteCurrentURL = nil
+        deleteCurrentName = ""
         selectedDeleteIDs = []
         deleteResult = nil
         addLog("删除所在文件夹: \(url.lastPathComponent)（借用\(label)）")
@@ -495,12 +503,16 @@ final class Model: ObservableObject {
     // MARK: - Permanent deletion (with progress, never via Recently Deleted)
 
     func listDeleteCandidates() {
-        guard let folder = deleteFolderURL else { return }
-        let ok = folder.startAccessingSecurityScopedResource()
-        defer { if ok { folder.stopAccessingSecurityScopedResource() } }
+        guard let root = deleteFolderURL, let folder = currentDeleteURL else { return }
+        // Security scope lives on the picked folder and covers everything
+        // under it, including browsed subfolders such as .Trash.
+        let ok = root.startAccessingSecurityScopedResource()
+        defer { if ok { root.stopAccessingSecurityScopedResource() } }
         do {
             // Hidden items included: they take space too, and hiding them
-            // would leave folders that can never be fully removed.
+            // would leave folders that can never be fully removed. This is
+            // also what makes .Trash visible when the picked folder is the
+            // local File Provider Storage root.
             let urls = try FileManager.default.contentsOfDirectory(
                 at: folder,
                 includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey],
@@ -528,12 +540,44 @@ final class Model: ObservableObject {
     }
 
     func toggleDeleteSelection(_ candidate: DeleteCandidate) {
+        // Never delete the trash folder itself; enter it and delete the
+        // stuck items inside instead.
+        if candidate.name == ".Trash" {
+            addLog(".Trash 是废纸篓目录本身，不要删它；点右侧「进入」，在里面勾选要彻底删掉的项目")
+            return
+        }
         if selectedDeleteIDs.contains(candidate.id) {
             selectedDeleteIDs.remove(candidate.id)
         } else {
             selectedDeleteIDs.insert(candidate.id)
         }
         deleteResult = nil
+    }
+
+    func enterDeleteSubfolder(_ candidate: DeleteCandidate) {
+        guard candidate.isDirectory, !isDeleteBusy else { return }
+        deleteCurrentURL = candidate.url
+        deleteCurrentName = candidate.name
+        selectedDeleteIDs = []
+        deleteResult = nil
+        addLog("进入子文件夹「\(candidate.name)」")
+        listDeleteCandidates()
+    }
+
+    func goUpDeleteFolder() {
+        guard let current = deleteCurrentURL, let root = deleteFolderURL, !isDeleteBusy else { return }
+        let parent = current.deletingLastPathComponent()
+        if parent.standardizedFileURL.path == root.standardizedFileURL.path {
+            deleteCurrentURL = nil
+            deleteCurrentName = ""
+        } else {
+            deleteCurrentURL = parent
+            deleteCurrentName = parent.lastPathComponent
+        }
+        selectedDeleteIDs = []
+        deleteResult = nil
+        addLog("返回上一级「\(deleteCurrentName.isEmpty ? deleteFolderName : deleteCurrentName)」")
+        listDeleteCandidates()
     }
 
     /// Phase 1: recursive count/size of the selection, then the
@@ -544,7 +588,7 @@ final class Model: ObservableObject {
             addLog("正在解压/压缩，等它结束再删除")
             return
         }
-        guard let folder = deleteFolderURL else {
+        guard let root = deleteFolderURL, let folder = currentDeleteURL else {
             addLog("先选要删的东西所在的文件夹")
             return
         }
@@ -562,8 +606,8 @@ final class Model: ObservableObject {
         deleteCancelFlag = flag
         addLog("统计要删除的 \(targets.count) 项: \(targets.map { $0.name }.joined(separator: ", "))")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let ok = folder.startAccessingSecurityScopedResource()
-            defer { if ok { folder.stopAccessingSecurityScopedResource() } }
+            let ok = root.startAccessingSecurityScopedResource()
+            defer { if ok { root.stopAccessingSecurityScopedResource() } }
             do {
                 let plan = try Deleter.scan(parent: folder, targets: targets, cancelFlag: flag) { count, bytes in
                     DispatchQueue.main.async {
@@ -1182,18 +1226,36 @@ struct CompressTab: View {
 struct DeleteCandidateRow: View {
     let candidate: DeleteCandidate
     let selected: Bool
+    let onToggle: () -> Void
+    let onEnter: () -> Void
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: selected ? "checkmark.circle.fill" : "circle")
-                .font(.system(size: 22))
-                .foregroundColor(selected ? Color.red : Color.secondary)
-            IconBadge(systemName: candidate.isDirectory ? "folder.fill" : "doc.fill",
-                      color: candidate.isDirectory ? Color.blue : Color.gray)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(candidate.name).foregroundColor(.primary).lineLimit(2)
-                Text(candidate.subtitle).font(.footnote).foregroundColor(.secondary)
+            Button(action: onToggle) {
+                HStack(spacing: 12) {
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 22))
+                        .foregroundColor(selected ? Color.red : Color.secondary)
+                    IconBadge(systemName: candidate.isDirectory ? "folder.fill" : "doc.fill",
+                              color: candidate.isDirectory ? Color.blue : Color.gray)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(candidate.name).foregroundColor(.primary).lineLimit(2)
+                        Text(candidate.name == ".Trash" ? "废纸篓目录，点右侧进入" : candidate.subtitle)
+                            .font(.footnote).foregroundColor(.secondary)
+                    }
+                }
             }
+            .buttonStyle(.plain)
             Spacer()
+            if candidate.isDirectory {
+                Button(action: onEnter) {
+                    HStack(spacing: 2) {
+                        Text("进入")
+                        Image(systemName: "chevron.right").font(.footnote)
+                    }
+                    .foregroundColor(.blue)
+                }
+                .buttonStyle(.plain)
+            }
         }
     }
 }
@@ -1205,10 +1267,23 @@ struct DeleteFolderSection: View {
         Section(header: Text("所在文件夹")) {
             Button(action: { showFolderPicker = true }) {
                 FolderRow(title: "选择所在文件夹",
-                          subtitle: model.hasDeleteFolder ? model.deleteFolderName : "点选要删的东西在哪个文件夹里",
+                          subtitle: model.hasDeleteFolder
+                            ? (model.isInDeleteSubfolder
+                               ? model.deleteFolderName + " / " + model.deleteCurrentName
+                               : model.deleteFolderName)
+                            : "点选要删的东西在哪个文件夹里",
                           systemName: "folder.fill", color: Color.red)
             }
             .disabled(model.isDeleteBusy)
+            if model.isInDeleteSubfolder {
+                Button(action: { model.goUpDeleteFolder() }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.left")
+                        Text("返回上一级（当前在「\(model.deleteCurrentName)」里）")
+                    }
+                }
+                .disabled(model.isDeleteBusy)
+            }
             if model.hasInputFolder {
                 Button("用输入文件夹（\(model.inputFolderName)）") {
                     model.useInputFolderForDelete()
@@ -1221,7 +1296,9 @@ struct DeleteFolderSection: View {
                 }
                 .disabled(model.isDeleteBusy)
             }
-            Text("选要删的东西所在的文件夹，在下面勾选它。删除是永久的：直接从本机移除，不进「最近删除」，无法恢复。")
+            Text(model.deleteCurrentName == ".Trash"
+                 ? "你现在在废纸篓目录 .Trash 里面：勾选卡住的项目彻底删掉，不要动 .Trash 本身。删除是永久的，无法恢复。"
+                 : "选要删的东西所在的文件夹，在下面勾选它；文件夹可点右侧「进入」往里走。删除是永久的：直接从本机移除，不进「最近删除」，无法恢复。")
                 .font(.footnote).foregroundColor(.secondary)
         }
     }
@@ -1236,11 +1313,11 @@ struct DeleteListSection: View {
                     .foregroundColor(.secondary)
             }
             ForEach(model.deleteCandidates) { candidate in
-                Button(action: { model.toggleDeleteSelection(candidate) }) {
-                    DeleteCandidateRow(candidate: candidate,
-                                       selected: model.selectedDeleteIDs.contains(candidate.id))
-                }
-                .disabled(model.isDeleteBusy)
+                DeleteCandidateRow(candidate: candidate,
+                                   selected: model.selectedDeleteIDs.contains(candidate.id),
+                                   onToggle: { model.toggleDeleteSelection(candidate) },
+                                   onEnter: { model.enterDeleteSubfolder(candidate) })
+                    .disabled(model.isDeleteBusy)
             }
         }
     }
@@ -1502,7 +1579,7 @@ struct SettingsTab: View {
     @State private var newPassword = ""
 
     var versionText: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.0"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.1"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         return build.isEmpty ? version : version + " (" + build + ")"
     }
