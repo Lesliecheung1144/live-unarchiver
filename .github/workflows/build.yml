@@ -11,16 +11,19 @@ permissions:
 jobs:
   build:
     runs-on: macos-26-intel
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
       - name: Install XcodeGen
+        timeout-minutes: 10
         run: brew install xcodegen
 
       - name: Generate Xcode project
         run: xcodegen generate
 
       - name: Build (no code signing)
+        timeout-minutes: 15
         run: |
           xcodebuild \
             -project LiveUnarchiver.xcodeproj \
@@ -44,12 +47,14 @@ jobs:
           ls -lh LiveUnarchiver-unsigned.ipa
 
       - name: Upload artifact
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: LiveUnarchiver-unsigned-ipa
           path: LiveUnarchiver-unsigned.ipa
 
       - name: Publish release
+        timeout-minutes: 5
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
