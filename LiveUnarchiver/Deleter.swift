@@ -211,6 +211,17 @@ enum Deleter {
         var attempted = 0
         var lastReport = Date.distantPast
 
+        // Extracted game folders often carry read-only directory
+        // permissions (0555): listing works, but unlink inside fails with
+        // EACCES because the parent folder is not writable. That is how a
+        // folder can become undeletable even in the Files app trash.
+        // Restore write permission on every folder in the plan first;
+        // these items are already confirmed for permanent deletion.
+        for item in plan.items where item.isDirectory {
+            if cancelFlag.cancelled { break }
+            makeWritable(item.url, isDirectory: true)
+        }
+
         for item in plan.items {
             if cancelFlag.cancelled { break }
             attempted += 1
@@ -258,15 +269,46 @@ enum Deleter {
     /// and links through unlink (fails if the path became a folder since
     /// the scan, instead of recursing into it).
     private static func removeOne(_ item: DeleteItem) -> String? {
+        if let code = attemptRemove(item) {
+            // Read-only parent folder or locked file: restore write
+            // permission on the item and its parent, then retry once.
+            if code == EACCES || code == EPERM {
+                makeWritable(item.url.deletingLastPathComponent(), isDirectory: true)
+                makeWritable(item.url, isDirectory: item.isDirectory)
+                if let retryCode = attemptRemove(item) {
+                    return describe(retryCode)
+                }
+                return nil
+            }
+            return describe(code)
+        }
+        return nil
+    }
+
+    /// Returns nil on success, or the errno on failure.
+    private static func attemptRemove(_ item: DeleteItem) -> Int32? {
         let result: Int32 = item.url.withUnsafeFileSystemRepresentation { path in
             guard let path = path else { return -1 }
             return item.isDirectory ? rmdir(path) : unlink(path)
         }
-        if result == 0 { return nil }
-        let code = errno
+        return result == 0 ? nil : errno
+    }
+
+    private static func describe(_ code: Int32) -> String {
         if code == ENOTEMPTY {
             return "文件夹不为空（统计后可能又新增了文件），已保留"
         }
         return String(cString: strerror(code))
+    }
+
+    /// Best-effort: clear the immutable lock and restore owner write
+    /// permission. Failures are ignored; the delete retry reports the
+    /// real error if this did not help.
+    private static func makeWritable(_ url: URL, isDirectory: Bool) {
+        let fm = FileManager.default
+        try? fm.setAttributes([.immutable: false], ofItemAtPath: url.path)
+        try? fm.setAttributes(
+            [.posixPermissions: isDirectory ? 0o755 : 0o644],
+            ofItemAtPath: url.path)
     }
 }

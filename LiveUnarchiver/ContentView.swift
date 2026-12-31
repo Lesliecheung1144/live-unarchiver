@@ -115,7 +115,7 @@ final class Model: ObservableObject {
             self?.deleteFolderPath = url.path
             self?.listDeleteCandidates()
         }
-        addLog("LiveUnarchiver v0.5.1（解压 zip / rar / 7z / tar 系列；压缩 zip / 7z / tar 系列；永久删除带进度）")
+        addLog("LiveUnarchiver v0.5.2（解压 zip / rar / 7z / tar 系列；压缩 zip / 7z / tar 系列；永久删除带进度）")
         addLog("LiveContainer 里请确认已开启「修复文件导入」")
     }
 
@@ -537,6 +537,18 @@ final class Model: ObservableObject {
         } catch {
             addLog("列删除目录失败: \(error.localizedDescription)")
         }
+    }
+
+    func selectAllDeleteCandidates() {
+        selectedDeleteIDs = Set(deleteCandidates
+            .filter { $0.name != ".Trash" }
+            .map { $0.id })
+        deleteResult = nil
+    }
+
+    func clearDeleteSelection() {
+        selectedDeleteIDs = []
+        deleteResult = nil
     }
 
     func toggleDeleteSelection(_ candidate: DeleteCandidate) {
@@ -1311,6 +1323,14 @@ struct DeleteListSection: View {
             if model.deleteCandidates.isEmpty {
                 Text(model.hasDeleteFolder ? "这个文件夹是空的" : "先选所在文件夹，这里会列出里面的文件和文件夹，点选勾上要删的（可多选）")
                     .foregroundColor(.secondary)
+            } else {
+                HStack {
+                    Button("全选") { model.selectAllDeleteCandidates() }
+                    Spacer()
+                    Button("取消全选") { model.clearDeleteSelection() }
+                        .foregroundColor(.secondary)
+                }
+                .disabled(model.isDeleteBusy)
             }
             ForEach(model.deleteCandidates) { candidate in
                 DeleteCandidateRow(candidate: candidate,
@@ -1579,7 +1599,7 @@ struct SettingsTab: View {
     @State private var newPassword = ""
 
     var versionText: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.1"
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.2"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         return build.isEmpty ? version : version + " (" + build + ")"
     }
