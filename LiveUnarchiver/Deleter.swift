@@ -1,6 +1,8 @@
 import Foundation
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
 #endif
 
 // Permanent deletion with progress (v0.5).
@@ -26,6 +28,15 @@ import Darwin
 //   rest stays put, and the outcome says exactly how far it got.
 // - A failure on one item does not stop the others; failures are counted
 //   and the first few are reported.
+//
+// Performance (v0.5.4): a 62k-item game folder crashed the app at the end
+// of the scan. The scan built a URL + URLResourceValues per item and the
+// final sort recomputed `url.pathComponents` (an array of strings) on
+// every one of ~1M comparisons; on a background thread those autoreleased
+// objects are never drained until the block ends, so memory ballooned
+// until the system killed the app. The scan now walks with
+// opendir/readdir/lstat and stores plain path strings with the depth
+// recorded as it goes, so the deepest-first sort compares integers only.
 
 struct DeleteCandidate: Identifiable, Hashable {
     let id: String // full path
@@ -41,9 +52,13 @@ struct DeleteCandidate: Identifiable, Hashable {
 }
 
 struct DeleteItem {
-    let url: URL
+    let path: String
+    let depth: Int // recorded during the scan; sorting must never recompute it
     let isDirectory: Bool
     let size: Int64 // file bytes; 0 for folders and links
+
+    var name: String { (path as NSString).lastPathComponent }
+    var parentPath: String { (path as NSString).deletingLastPathComponent }
 }
 
 struct DeletePlan {
@@ -108,7 +123,6 @@ enum Deleter {
                      targets: [DeleteCandidate],
                      cancelFlag: DeleteCancelFlag,
                      onScanProgress: (Int, Int64) -> Void) throws -> DeletePlan {
-        let fm = FileManager.default
         let parentPath = parent.standardizedFileURL.path
         guard parentPath != "/" else {
             throw DeleterError.message("不能对根目录做删除操作")
@@ -125,48 +139,61 @@ enum Deleter {
         }
 
         var items: [DeleteItem] = []
+        items.reserveCapacity(8192)
         var fileCount = 0
         var directoryCount = 0
         var totalBytes: Int64 = 0
-        var stack: [URL] = targets.map { $0.url }
+        // Depth is carried along the walk so the final sort never has to
+        // split paths apart again (that was the 62k-item crash).
+        var stack: [(path: String, depth: Int)] = targets.map {
+            ($0.url.path, $0.url.path.filter { $0 == "/" }.count)
+        }
         var lastReport = Date.distantPast
 
-        while let popped = stack.popLast() {
+        while let (path, depth) = stack.popLast() {
             if cancelFlag.cancelled { throw DeleterError.cancelled }
-            // Top targets come from the candidate list, which prefetched
-            // resource values; drop that cache so a target replaced on disk
-            // since listing (file swapped for a folder, etc.) is scanned as
-            // what it is now, not what it was then.
-            var url = popped
-            url.removeAllCachedResourceValues()
-            let values: URLResourceValues
-            do {
-                values = try url.resourceValues(
-                    forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey])
-            } catch {
+            // lstat, not stat: a symlink is counted (and later removed)
+            // as a link, never followed to its target. It also reads the
+            // item as it is now, not as the candidate list cached it.
+            var st = stat()
+            guard lstat(path, &st) == 0 else {
                 throw DeleterError.message(
-                    "统计失败：「\(url.lastPathComponent)」读不到（\(error.localizedDescription)），已中止，没有删任何东西")
+                    "统计失败：「\((path as NSString).lastPathComponent)」读不到（\(String(cString: strerror(errno)))），已中止，没有删任何东西")
             }
-            if values.isSymbolicLink == true {
-                // Delete the link itself, never follow it to its target.
-                items.append(DeleteItem(url: url, isDirectory: false, size: 0))
+            switch st.st_mode & S_IFMT {
+            case S_IFLNK:
+                items.append(DeleteItem(path: path, depth: depth,
+                                        isDirectory: false, size: 0))
                 fileCount += 1
-            } else if values.isDirectory == true {
-                items.append(DeleteItem(url: url, isDirectory: true, size: 0))
+            case S_IFDIR:
+                items.append(DeleteItem(path: path, depth: depth,
+                                        isDirectory: true, size: 0))
                 directoryCount += 1
-                do {
-                    // No .skipsHiddenFiles: hidden files must go too, or the
-                    // folder never becomes empty.
-                    let children = try fm.contentsOfDirectory(
-                        at: url, includingPropertiesForKeys: nil, options: [])
-                    stack.append(contentsOf: children)
-                } catch {
+                // No skipping hidden files: they must go too, or the
+                // folder never becomes empty.
+                guard let dir = opendir(path) else {
                     throw DeleterError.message(
-                        "统计失败：文件夹「\(url.lastPathComponent)」打不开（\(error.localizedDescription)），已中止，没有删任何东西")
+                        "统计失败：文件夹「\((path as NSString).lastPathComponent)」打不开（\(String(cString: strerror(errno)))），已中止，没有删任何东西")
                 }
-            } else {
-                let size = Int64(values.fileSize ?? 0)
-                items.append(DeleteItem(url: url, isDirectory: false, size: size))
+                errno = 0
+                while let entry = readdir(dir) {
+                    let name = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
+                        String(cString: UnsafeRawPointer(ptr)
+                            .assumingMemoryBound(to: CChar.self))
+                    }
+                    if name == "." || name == ".." { continue }
+                    stack.append((path + "/" + name, depth + 1))
+                }
+                let readError = errno
+                closedir(dir)
+                if readError != 0 {
+                    throw DeleterError.message(
+                        "统计失败：文件夹「\((path as NSString).lastPathComponent)」读到一半出错（\(String(cString: strerror(readError)))），已中止，没有删任何东西")
+                }
+            default:
+                let size = Int64(st.st_size)
+                items.append(DeleteItem(path: path, depth: depth,
+                                        isDirectory: false, size: size))
                 fileCount += 1
                 totalBytes += size
             }
@@ -178,12 +205,9 @@ enum Deleter {
         onScanProgress(items.count, totalBytes)
 
         // Deepest first: children are gone before their folder is removed.
-        items.sort {
-            let a = $0.url.pathComponents.count
-            let b = $1.url.pathComponents.count
-            if a != b { return a > b }
-            return $0.url.path > $1.url.path
-        }
+        // Depth was recorded during the walk, so this compares integers
+        // only — no path splitting inside the comparator.
+        items.sort { $0.depth > $1.depth }
         return DeletePlan(parentName: parent.lastPathComponent,
                           topNames: targets.map { $0.name },
                           items: items,
@@ -207,7 +231,11 @@ enum Deleter {
         var freed: Int64 = 0
         var failures: [String] = []
         var failureCount = 0
-        var failedPaths: [String] = []
+        // Folders that cannot become empty because something inside them
+        // failed. A failure marks its parent; a skipped folder marks its
+        // own parent in turn, so this stays O(1) per item even when tens
+        // of thousands of items fail.
+        var blockedFolders: Set<String> = []
         var attempted = 0
         var lastReport = Date.distantPast
 
@@ -220,10 +248,10 @@ enum Deleter {
         var permissionNote: String?
         for item in plan.items where item.isDirectory {
             if cancelFlag.cancelled { break }
-            let errors = makeWritable(item.url, isDirectory: true)
+            let errors = makeWritable(item.path, isDirectory: true)
             if permissionNote == nil, let first = errors.first {
-                permissionNote = "改权限失败「\(item.url.lastPathComponent)」：\(first)"
-                    + "（\(diagnostics(item.url))）"
+                permissionNote = "改权限失败「\(item.name)」：\(first)"
+                    + "（\(diagnostics(item.path))）"
             }
         }
         if let permissionNote = permissionNote {
@@ -236,14 +264,13 @@ enum Deleter {
             // A folder whose child could not be deleted cannot become
             // empty; skip it instead of failing every ancestor in turn.
             // It still counts as remaining, just not as another failure.
-            if item.isDirectory,
-               failedPaths.contains(where: { $0.hasPrefix(item.url.path + "/") }) {
-                failedPaths.append(item.url.path)
+            if item.isDirectory, blockedFolders.contains(item.path) {
+                blockedFolders.insert(item.parentPath)
             } else if let errorText = removeOne(item) {
                 failureCount += 1
-                failedPaths.append(item.url.path)
+                blockedFolders.insert(item.parentPath)
                 if failures.count < 10 {
-                    failures.append("\(item.url.lastPathComponent)：\(errorText)")
+                    failures.append("\(item.name)：\(errorText)")
                 }
             } else {
                 deleted += 1
@@ -281,8 +308,8 @@ enum Deleter {
             // Read-only parent folder or locked file: restore write
             // permission on the item and its parent, then retry once.
             if code == EACCES || code == EPERM {
-                _ = makeWritable(item.url.deletingLastPathComponent(), isDirectory: true)
-                _ = makeWritable(item.url, isDirectory: item.isDirectory)
+                _ = makeWritable(item.parentPath, isDirectory: true)
+                _ = makeWritable(item.path, isDirectory: item.isDirectory)
                 if attemptRemove(item) == nil { return nil }
                 // Last resort: coordinated deletion through the system
                 // file provider, which can succeed where raw unlink is
@@ -290,7 +317,7 @@ enum Deleter {
                 // so nothing unconfirmed is removed recursively.
                 if coordinatedRemove(item) { return nil }
                 return describe(code)
-                    + "（父文件夹 \(diagnostics(item.url.deletingLastPathComponent()))）"
+                    + "（父文件夹 \(diagnostics(item.parentPath))）"
             }
             return describe(code)
         }
@@ -298,40 +325,44 @@ enum Deleter {
     }
 
     private static func coordinatedRemove(_ item: DeleteItem) -> Bool {
+        #if canImport(Darwin)
         if item.isDirectory {
             let children = try? FileManager.default.contentsOfDirectory(
-                atPath: item.url.path)
+                atPath: item.path)
             guard children?.isEmpty == true else { return false }
         }
         var coordinatorError: NSError?
         var removed = false
         NSFileCoordinator().coordinate(
-            writingItemAt: item.url, options: .forDeleting,
+            writingItemAt: URL(fileURLWithPath: item.path), options: .forDeleting,
             error: &coordinatorError) { url in
             removed = (try? FileManager.default.removeItem(at: url)) != nil
         }
         return removed
+        #else
+        return false
+        #endif
     }
 
     /// Permission/owner/flags snapshot for failure logs, e.g.
     /// "mode=0555 uid=501 flags=0 writable=false".
-    private static func diagnostics(_ url: URL) -> String {
+    private static func diagnostics(_ path: String) -> String {
         var st = stat()
-        let ok: Int32 = url.withUnsafeFileSystemRepresentation { path in
-            guard let path = path else { return -1 }
-            return stat(path, &st)
-        }
-        guard ok == 0 else { return "stat 失败" }
+        guard stat(path, &st) == 0 else { return "stat 失败" }
         let mode = String(st.st_mode & 0o7777, radix: 8)
-        let writable = FileManager.default.isWritableFile(atPath: url.path)
-        return "mode=0\(mode) uid=\(st.st_uid) flags=\(st.st_flags) writable=\(writable)"
+        let writable = FileManager.default.isWritableFile(atPath: path)
+        #if canImport(Darwin)
+        let flags = st.st_flags
+        #else
+        let flags = 0
+        #endif
+        return "mode=0\(mode) uid=\(st.st_uid) flags=\(flags) writable=\(writable)"
     }
 
     /// Returns nil on success, or the errno on failure.
     private static func attemptRemove(_ item: DeleteItem) -> Int32? {
-        let result: Int32 = item.url.withUnsafeFileSystemRepresentation { path in
-            guard let path = path else { return -1 }
-            return item.isDirectory ? rmdir(path) : unlink(path)
+        let result = item.path.withCString { cPath in
+            item.isDirectory ? rmdir(cPath) : unlink(cPath)
         }
         return result == 0 ? nil : errno
     }
@@ -347,15 +378,16 @@ enum Deleter {
     /// via syscalls directly. Returns error descriptions (empty on
     /// success) so failures can be logged instead of swallowed.
     @discardableResult
-    private static func makeWritable(_ url: URL, isDirectory: Bool) -> [String] {
+    private static func makeWritable(_ path: String, isDirectory: Bool) -> [String] {
         var errors: [String] = []
         let mode: mode_t = isDirectory ? 0o755 : 0o644
-        url.withUnsafeFileSystemRepresentation { path in
-            guard let path = path else { return }
-            if chflags(path, 0) != 0 {
+        path.withCString { cPath in
+            #if canImport(Darwin)
+            if chflags(cPath, 0) != 0 {
                 errors.append("chflags: \(String(cString: strerror(errno)))")
             }
-            if chmod(path, mode) != 0 {
+            #endif
+            if chmod(cPath, mode) != 0 {
                 errors.append("chmod: \(String(cString: strerror(errno)))")
             }
         }

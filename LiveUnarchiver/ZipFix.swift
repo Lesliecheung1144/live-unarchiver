@@ -454,7 +454,12 @@ enum ZipRenameFix {
         }
         // Deepest first so parent folders are renamed after their children;
         // mergeMove handles the target folder already existing by then.
-        pairs.sort { $0.from.filter { $0 == "/" }.count > $1.from.filter { $0 == "/" }.count }
+        // Depth precomputed once per pair: counting slashes inside the
+        // comparator re-scans both paths on every comparison.
+        pairs = pairs
+            .map { (depth: $0.from.filter { $0 == "/" }.count, pair: $0) }
+            .sorted { $0.depth > $1.depth }
+            .map { $0.pair }
         var renamed = 0
         var seen = Set<String>()
         for pair in pairs {
@@ -484,7 +489,13 @@ enum ZipRenameFix {
                                              includingPropertiesForKeys: nil) else { return 0 }
         var urls: [URL] = []
         for case let url as URL in enumerator { urls.append(url) }
-        urls.sort { $0.pathComponents.count > $1.pathComponents.count }
+        // Depth precomputed once per URL: pathComponents inside the
+        // comparator rebuilds a string array per comparison and crashed
+        // the delete scan on a 62k-item folder (v0.5.4).
+        urls = urls
+            .map { (depth: $0.path.filter { $0 == "/" }.count, url: $0) }
+            .sorted { $0.depth > $1.depth }
+            .map { $0.url }
         var renamed = 0
         for url in urls {
             let name = url.lastPathComponent
